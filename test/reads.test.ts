@@ -133,11 +133,13 @@ describe("D1 rows read per request (budgets)", () => {
     ["/trips/1/photos", 80],              // K2: the trip by key and the cron's picks by (trip, pick): 60 of its 300 photos
     ["/trips/1/journal", 20],             // the trip by key, and its notes by the primary key's prefix       // about 110 when written: the trip's window by the date index (bounded), and each priced booking by idx_txn_pair (INDEXED BY: the date index read a year)
     ["/transactions?trip_id=1", 350],    // 175 when written: starts from the trip's links (CROSS JOIN), not the date index                       // 218 when written. SUB: 4 offers, each requirement's window by account and date (bounded at both ends), and one payout look-up
+    ["/transactions?trip_id=1,2", 350],  // §41: several trips, from their links by the primary key (DISTINCT), never the date index
+    ["/trips/list", 20],                 // §41: the trips table alone, for the dashboard
     ["/bills", 9000],                    // 28 cards x 12 statements (each window an index range: an OR there read 85,000), plus 40 own bills
     ["/health", 100],
     ["/items", 100],
-    ["/transactions", 2500],             // newest 500, via the date index
-    ["/transactions?before=2025-06-01:3000", 2500],   // the next page, via the same index
+    ["/transactions", 2600],             // newest 500, via the date index (2,500 before §41; each row's trips labels add a probe of idx_trip_txn_transaction: +2 here)
+    ["/transactions?before=2025-06-01:3000", 2600],   // the next page, via the same index
     ["/transactions?category=FOOD_AND_DRINK", 2500],   // a category: the newest 500 of it
     ["/accounts", 3500],                 // card members: only accounts that have some
     ["/accounts?view=all&manual=1&members=0", 200],   // Accounts: one row per account, no card members (docs/accounts.md)

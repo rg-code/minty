@@ -166,6 +166,14 @@ export async function deleteTrip(env: Env, id: number): Promise<Response> {
   return json({ id, removed: true });
 }
 
+/** GET /trips/list: the trips alone, newest first, for the dashboard's Trips labels, filter and "Add to trip"
+ * (docs/trips.md §41). Reads the trips table only. */
+export async function tripList(env: Env): Promise<Response> {
+  const { results } = await env.DB.prepare("SELECT id, name, start_date, end_date FROM trips ORDER BY start_date DESC, id DESC")
+    .all<{ id: number; name: string; start_date: string; end_date: string }>();
+  return json(results);
+}
+
 /** GET /trips: every trip with its bookings (and the count of its transactions), and the bookings
  * not in a trip yet. Reads the trips and bookings once each, and the links by index. */
 export async function listTrips(env: Env): Promise<Response> {

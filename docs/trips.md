@@ -1480,3 +1480,27 @@ found the same day):
 
 The service worker's cache is `kos-v6`. Kos on its own gets all of it except FlightAware, once the landing site is
 rebuilt (`scripts/build-kos.mjs`).
+
+## 41. Trips as labels on Minty's transactions (owner, 2026-12-07)
+
+The owner asked for trips inside the dashboard's tags: a "Trips" group with each trip under it, and a way to put
+selected transactions in a trip from the dashboard. **Labels, not tags** (owner): this revisits §6's "Not tags" by
+keeping its link table as the one truth and showing it as a label. No `transaction_tags` row is written for a trip's
+name, so a renamed trip's label follows it, a person's own tag of the same word stays theirs, and a trip's own tags
+(§18) still work as before.
+- **On each row:** `GET /transactions` gives `trips: [{id, name}]`, the trips it's confirmed in (never a dismissed
+  link), newest first, by `idx_trip_txn_transaction` for each row shown (+2 rows read on the 500-row page in
+  `test/reads.test.ts`). The dashboard shows each as a mint chip, "Trips › Tokyo"; tapping it filters by that trip.
+- **The filter:** the Tags menu has a **Trips** group, folded until opened, with the count ticked beside it. Ticked
+  trips narrow the list to transactions in **any** of them, and AND with the tags, categories and every other filter.
+  `GET /transactions?trip_id=1,2` (or the parameter repeated; at most 20) starts from those trips' links by the
+  primary key (`DISTINCT`, since a transaction can be in two), never the date index. The button says "Trip: Tokyo"
+  or "2 trips"; Clear unticks them too. The one-trip view (`/?trip=ID`, from Kos) leaves the group out.
+- **The trips:** `GET /trips/list`, the trips table alone (id, name, dates), newest first (2 rows read here).
+- **Select:** **Add to trip…** lists the trips and **New trip…**: a name asked for, its dates the selected
+  transactions' first and last days, made by `POST /trips` (so it gets its code and address like any trip). Both
+  link through Kos's own `POST /trips/{id}/transactions` (`confirm`, 500 at a time), which also puts the trip's own
+  tags on them (§18). **Remove from trip…** appears when selected rows are in a trip (`remove`, taking off only what
+  the trip added). The list is then read again with the selection kept, so the labels and tags are the server's.
+- **Not on its own:** Kos on its own has no transactions, so nothing changes there. The live demo has it, on its
+  made-up trips.
