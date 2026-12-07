@@ -1504,3 +1504,32 @@ name, so a renamed trip's label follows it, a person's own tag of the same word 
   the trip added). The list is then read again with the selection kept, so the labels and tags are the server's.
 - **Not on its own:** Kos on its own has no transactions, so nothing changes there. The live demo has it, on its
   made-up trips.
+
+## 42. Gmail's changes to bookings Kos has, applied by themselves (owner, 2026-12-07)
+
+The owner changed a flight from a connection to a direct one, and Kos kept showing the two old legs. Two causes:
+the reader took the email's "Original itinerary" block's flight numbers and airports as flights too (only its dates
+and times were left out), and nothing replaced or removed legs; a booking was matched and patched one at a time.
+Now (owner: automatic):
+- **The reader** (`kos-parse.js`): an old plan's block ("Original itinerary (no longer valid)", "Previously", "Was:")
+  gives no flight numbers or airports either. A change email ("schedule change", "new itinerary", "rebooked",
+  "rescheduled", "has been changed"…) marks its bookings `changed`, and is never read as a cancellation: a rebooking
+  that says "your original flight has been cancelled" is the new plan.
+- **What an email changes** (`store.planEmailUpdates`, both stores): for each email's journey (a connection, or one
+  flight) whose confirmation code, first airport and last airport are a journey Kos has (within a day of its dates),
+  but with other legs, Kos's legs are updated in place: a leg with the same airports or flight number takes its new
+  times; a leg kept for a new flight takes its number, airports and times, and loses its seat, gate and terminal.
+  Legs it no longer has are deleted **into the first leg kept** (`DELETE /trips/items/{id}?into={kept}`: attachments
+  and the transactions' link move first; on the device, its files kept there too). More legs than before: the rest
+  are added to the trip. An email about one leg (a check-in reminder) never drops another: the endpoints must match.
+  Otherwise, one booking Kos has with something new (a schedule change's times, a stay's dates) gets those fields,
+  as its Update button does.
+- **The newest email wins:** per confirmation code, only the newest email in a check applies, and none older than the
+  last one that changed it (kept on the device, `kos-gmail-applied`), so the original confirmation, read later,
+  never puts the old legs back.
+- **By itself:** on the first screen, at most every 30 minutes, Kos asks the Gmail script quietly (Kos inside Minty
+  and on its own), applies the changes and says so in a banner, with **Undo** (the old bookings back; attachments
+  stay on the leg they moved to) and OK. Emails it looked at with nothing to change aren't read again by this check.
+- **Still asked:** new bookings wait for Add (and for the pooling of §26), and a cancellation of a booking Kos has
+  still needs its Delete: its email stays unread, so the Add page offers it.
+- A leg changed to another flight starts its live status and its share of FlightAware's calls afresh (§32, §40).

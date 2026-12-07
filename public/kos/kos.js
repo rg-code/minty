@@ -7,7 +7,7 @@
 // Wanderlog. Hash routes: #/ · #/trip/ID[/flights|/spending] · #/trip/ID/edit · #/new · #/add[?trip=ID] · #/item/ID.
 import { createMap, drawTrip, focus, loadAirports, mapProblem, mapProblemText } from "./map.js";
 import { FILE_ACCEPT, fileKind, flightTimes, localFiles, mintyFiles, upcomingFlights, whenOf } from "./store.js";
-import { MODE, SHARE_BASE, SUM_KINDS, backupDue, cityNames, cityOf, exportFile, importFile, isTripCode, isWikimediaImage, keepData, readShare, reportMail, SHARE_RE, shareLink, shareString, journeys, matchBooking, planTrips, shiftSample, tripSpan, splitBills, store, tripAddress, tripFor, tripSummary } from "./store.js";
+import { MODE, SHARE_BASE, SUM_KINDS, backupDue, cityNames, cityOf, exportFile, importFile, isTripCode, isWikimediaImage, keepData, readShare, reportMail, SHARE_RE, shareLink, shareString, journeys, matchBooking, planEmailUpdates, planTrips, shiftSample, tripSpan, splitBills, store, tripAddress, tripFor, tripSummary } from "./store.js";
 import * as gmail from "./gmail.js";
 import { daySpend, lineFor, tripStats } from "./journal.js";
 import { parseWhere } from "./where.js";
@@ -196,7 +196,7 @@ function home() {
   const ready = data.trips.filter((t) => t.end_date < today && t.end_date >= recent
     && (MODE === "device" ? !seenHere.includes(t.id) : t.journal_ready_at && !t.journal_seen_at)).slice(0, 2);
   const ownTrips = data.trips.filter((t) => !(sample?.trips ?? []).includes(t.id));
-  return `${autoBanner()}${billsBanner()}${backupReminder(ownTrips.length ? ownTrips : null)}${ready.map((t) => `<a class="card j-ready" href="#/trip/${t.id}/journal"><span class="grow"><b>Your ${esc(t.name)} journal is ready.</b> <span class="muted">Its days, its map and room for your notes.</span></span><span class="btn small primary">Open</span></a>`).join("")}
+  return `${autoBanner()}${gmailBanner()}${billsBanner()}${backupReminder(ownTrips.length ? ownTrips : null)}${ready.map((t) => `<a class="card j-ready" href="#/trip/${t.id}/journal"><span class="grow"><b>Your ${esc(t.name)} journal is ready.</b> <span class="muted">Its days, its map and room for your notes.</span></span><span class="btn small primary">Open</span></a>`).join("")}
     ${sample ? `<div class="card sample-note"><span class="grow"><b>Sample trips.</b> Made up, to show what Kos does: open one, look at its flights and map, change anything. They're only in this browser.
       Start your own with <a href="#/new">New trip</a> or <a href="#/add">Add a booking</a>.</span><button type="button" class="btn small" data-sample-remove>Remove them</button></div>` : ""}
     ${deckHtml()}
@@ -1054,7 +1054,7 @@ function sourceBox(source) {
 }
 /** A found booking against Kos's own: new, already there, a change to one there, or a cancellation. */
 const allItems = () => (data ? [...data.trips.flatMap((t) => t.items), ...data.unassigned] : []);
-const CHANGE_WORD = { start_at: "time", end_at: "time", dep_airport: "airport", arr_airport: "airport", place: "place", price_cents: "price", points: "points", flight_number: "flight", confirmation: "confirmation", card_last4: "card", card_network: "card" };
+const CHANGE_WORD = { start_at: "time", end_at: "time", dep_airport: "airport", arr_airport: "airport", place: "place", price_cents: "price", points: "points", flight_number: "flight", confirmation: "confirmation", card_last4: "card", card_network: "card", seat: "seat", dep_terminal: "terminal", dep_gate: "gate", airline: "airline", currency: "price", points_program: "points", booked_on: "booking date" };
 function standing(b) {
   const m = matchBooking(asItem(b, null), allItems());
   if (b.status === "cancelled") return { kind: m.item ? "cancel" : "cancelled-gone", item: m.item };
@@ -1068,10 +1068,19 @@ function problemsFor(list) {
   return out;
 }
 const checkPill = (p) => `<span class="pill warn" title="Kos read times that can't be right: open it and check">Check: ${esc(p[0])}</span>`;
+let shownPlan = null;                  // what the suggestions' Update in Kos applies (docs/trips.md §42)
 function suggestionsHtml(list, from) {
   if (!list.length) return `<div class="suggest muted">${from === "gmail" ? "No new bookings in your Kos label." : "Nothing recognisable there: fill the form in yourself."}</div>`;
-  const groups = journeys(list.map((b, k) => ({ ...asItem(b, null), id: k }))), n = groups.length, probs = problemsFor(list);
   const fromEmail = from === "email" || from === "gmail";
+  // an email's change to bookings Kos has (a rebooking): one row and one Update, never its new legs offered as new
+  // bookings beside the old ones; legs a newer email overrides aren't offered either
+  const plan = fromEmail ? planFor(list, from) : null, hide = new Set(plan ? [...plan.replaced, ...plan.stale] : []);
+  shownPlan = plan?.journeys.length ? { plan, list } : null;
+  const changed = shownPlan ? `<div class="suggest"><b>Itinerary changed</b>${from === "gmail" ? " in your Gmail" : ""}:<div class="list" style="margin-top:8px">${plan.journeys.map((j) => { const t = tripById(j.trip_id);
+      return `<div class="row"><span class="grow">${t ? `<b>${esc(t.name)}</b>: ` : ""}${esc(j.was)} is now <b>${esc(j.now)}</b><span class="muted">Kos changes its flights; a leg it drops goes, its attachments to the flight kept.</span></span></div>`; }).join("")}</div>
+    <div class="actions"><button type="button" class="btn primary" data-apply-plan>Update in Kos</button></div></div>` : "";
+  if (list.every((b, k) => hide.has(k))) return changed;
+  const groups = journeys(list.map((b, k) => ({ ...asItem(b, null), id: k })).filter((b) => !hide.has(b.id))), n = groups.length, probs = problemsFor(list);
   // from an email, a connection is one row and one Add (each leg is still saved as its own booking)
   const legsOf = new Map(fromEmail ? groups.filter((g) => g.length > 1).map((g) => [g[0].id, g.map((x) => x.id)]) : []);
   const inGroup = new Set([...legsOf.values()].flatMap((ids) => ids.slice(1)));
@@ -1086,7 +1095,7 @@ function suggestionsHtml(list, from) {
     return `<div class="row"><span class="grow"><b>${esc(route)}</b>
       <span class="muted">Flight · ${legs.length} legs${nums ? ` (${esc(nums)})` : ""} · ${esc(fmtDay(dateOf(it[0].start_at)) || "no date")}${it[0].confirmation ? ` · ${esc(it[0].confirmation)}` : ""}${suggestTrip(legs[0]) ? ` · <b>→ ${esc(suggestTrip(legs[0]).name)}</b>` : ""}</span>${legs[0].quote ? `<q>${esc(legs[0].quote)}</q>` : ""}</span>${action}</div>`;
   };
-  return `<div class="suggest"><b>Found ${n} booking${n === 1 ? "" : "s"}</b>${n !== list.length && !legsOf.size ? ` (${list.length} parts: each flight leg is its own)` : ""}, check each:<div class="list" style="margin-top:8px">${list.map((b, n) => inGroup.has(n) ? "" : legsOf.has(n) ? journeyRow(legsOf.get(n)) : `<div class="row"><span class="grow"><b>${esc(itemTitle(b))}</b>
+  return `${changed}<div class="suggest"><b>Found ${n} booking${n === 1 ? "" : "s"}</b>${n !== list.length && !legsOf.size ? ` (${list.length} parts: each flight leg is its own)` : ""}, check each:<div class="list" style="margin-top:8px">${list.map((b, n) => hide.has(n) || inGroup.has(n) ? "" : legsOf.has(n) ? journeyRow(legsOf.get(n)) : `<div class="row"><span class="grow"><b>${esc(itemTitle(b))}</b>
       <span class="muted">${esc(KIND[b.kind] ?? "")} · ${esc(fmtDay(dateOf(b.start_at ?? b.start)) || "no date")}${b.confirmation ? ` · ${esc(b.confirmation)}` : ""}${suggestTrip(b) ? ` · <b>→ ${esc(suggestTrip(b).name)}</b>` : ""}</span>${b.quote ? `<q>${esc(b.quote)}</q>` : ""}</span>
       ${(() => {
         const s = standing(b);
@@ -1326,6 +1335,80 @@ function autoBanner() {
     <button type="button" class="btn small" data-auto-undo>Undo</button><button type="button" class="btn small ghost" data-auto-ok>OK</button></div>`;
 }
 
+// --- Gmail's changes to bookings Kos has, applied by themselves (docs/trips.md §42) ----------------
+// Owner, 2026-12-07: a connection rebooked as a direct flight, and Kos kept the old legs. On the first screen, at most
+// every 30 minutes, Kos asks Gmail quietly and applies what new emails change (store.planEmailUpdates): a journey's
+// new legs, a schedule change's times. A banner says what changed, with Undo. New bookings still wait for Add, and
+// a cancellation still asks before it deletes (its email stays unread, so Add offers it).
+const GMAIL_AUTO = "kos-gmail-auto-checked", GMAIL_APPLIED = "kos-gmail-applied", GMAIL_LOOKED = "kos-gmail-auto-looked";
+let lastGmail = null, gmailRunning = false;
+const lsJson = (k, d) => { try { return JSON.parse(localStorage.getItem(k) ?? "null") ?? d; } catch { return d; } };
+const lsPut = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: it asks again next time */ } };
+const bare = ({ id, created_at, updated_at, files, ...keep }) => keep;
+const codeKey = (c) => String(c ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+/** Found bookings (the reader's shape) as the planner's: Kos's item shape, with their email's id and time. */
+const asPlanned = (list) => list.map((b) => ({ ...asItem(b, null), status: b.status ?? null, changed: Boolean(b.changed), msgId: b.msgId ?? null, sent: b.sent ?? 0 }));
+/** What emails change, from Gmail (the codes Kos last changed count) or an email file or paste (they don't). */
+const planFor = (list, from) => planEmailUpdates(asPlanned(list), allItems(), from === "gmail" ? lsJson(GMAIL_APPLIED, {}) : {});
+/** A plan applied (the first screen's quiet check, or Update in Kos on the Add page): the updates, the new legs, the
+ * dropped legs into the one kept; the codes it changed remembered; from Gmail, each email whose bookings are all
+ * settled marked read (a cancellation of a booking Kos has stays unread, so Add shows its Delete). */
+async function applyEmailPlan(plan, list, { gmailRead = false } = {}) {
+  const planned = asPlanned(list), done = { updates: [], deletes: [], adds: [], journeys: plan.journeys };
+  for (const u of plan.updates) { await store.saveItem(u.id, { ...bare(u.before), ...u.patch }); done.updates.push(u); }
+  for (const a of plan.adds) { const r = await store.saveItem(null, { ...a.item, source: "email" }); done.adds.push({ id: r.id, item: a.item }); }
+  for (const d of plan.deletes) {
+    if (d.into) await localFiles.moveItem(d.id, d.into);   // its files kept on this device, to the leg kept
+    await store.deleteItem(d.id, { into: d.into }); done.deletes.push(d);
+  }
+  const applied = lsJson(GMAIL_APPLIED, {});              // an older email for these codes never applies again
+  planned.forEach((b, k) => { const c = codeKey(b.confirmation); if (c && plan.handled.has(k) && b.sent) applied[c] = Math.max(applied[c] ?? 0, b.sent); });
+  lsPut(GMAIL_APPLIED, applied);
+  await load();
+  if (gmailRead) {
+    const now = allItems(), settled = (b, k) => plan.handled.has(k) || (b.status === "cancelled" ? !matchBooking(b, now).item : matchBooking(b, now).same);
+    const ids = [...new Set(planned.map((b) => b.msgId).filter(Boolean))];
+    gmail.markSeen(ids.filter((id) => planned.every((b, k) => b.msgId !== id || settled(b, k))));
+  }
+  return done;
+}
+async function autoGmail() {
+  if (gmailRunning || !data || !gmail.config() || Date.now() - lsNum(GMAIL_AUTO) < 30 * 6e4) return;
+  gmailRunning = true; lsSet(GMAIL_AUTO, Date.now());
+  let done = { updates: [], deletes: [], adds: [], journeys: [] };
+  try {
+    const since = addDays(localDay(), -60), codes = data.trips.filter((t) => isTripCode(t.code) && t.end_date >= since).map((t) => t.code);
+    // emails looked at before with nothing for Kos to change (new bookings, a cancellation): Add still offers them
+    const looked = new Set(lsJson(GMAIL_LOOKED, []));
+    const msgs = (await gmail.pull(codes)).filter((m) => !looked.has(m.id));
+    if (!msgs.length) return;
+    const found = [];
+    for (const m of msgs) {
+      const r = await store.readEmail(gmail.rawBytes(m.raw).buffer);
+      const sent = Date.parse(r.date ?? "") || 0;
+      for (const b of await emailBookings(r)) found.push({ ...b, msgId: m.id, sent });
+    }
+    done = await applyEmailPlan(planFor(found, "gmail"), found, { gmailRead: true });
+    lsPut(GMAIL_LOOKED, [...looked, ...msgs.map((m) => m.id)].slice(-300));
+  } catch (e) { console.warn("Kos couldn't check Gmail for changes:", e.message); }
+  finally { gmailRunning = false; }
+  if (!done.updates.length && !done.deletes.length && !done.adds.length) return;
+  lastGmail = done;
+  if (!route().parts.length) { const y = scrollY; await render(); scrollTo(0, y); }
+}
+function gmailBanner() {
+  const g = lastGmail;
+  if (!g) return "";
+  const lines = [...g.journeys.map((j) => { const t = tripById(j.trip_id);
+      return `${t ? `<a href="#/trip/${t.id}">${esc(t.name)}</a>: ` : ""}${esc(j.was)} is now <b>${esc(j.now)}</b>`; }),
+    ...g.updates.filter((u) => !u.journey).slice(0, 3)
+      .map((u) => `${esc(itemTitle({ ...u.before, ...u.patch }))}: new ${esc([...new Set(Object.keys(u.patch).map((k) => CHANGE_WORD[k] ?? k))].join(", "))}`)];
+  const n = new Set([...g.updates.map((u) => u.id), ...g.deletes.map((d) => d.id), ...g.adds.map((a) => a.id)]).size;
+  return `<div class="card auto-note" id="gmailNote"><span class="grow"><b>Kos updated ${n} booking${n === 1 ? "" : "s"} from your Gmail</b>: ${lines.join("; ")}.
+    ${g.deletes.length ? `<span class="muted">Legs it no longer has are gone; their attachments moved to the flight kept.</span>` : ""}</span>
+    <button type="button" class="btn small" data-gmail-undo>Undo</button><button type="button" class="btn small ghost" data-gmail-ok>OK</button></div>`;
+}
+
 // --- Bills by email (docs/bills.md), on a Minty: Kos reads the bills forwarded to +bills (the Gmail
 // script's Bills view, label Bills) on this device, as Bills reads PDFs (pdf.js, bill-parse.js), and
 // adds the complete ones to Minty's Bills through its API; only their fields and a SHA-256 leave. Kos
@@ -1446,7 +1529,7 @@ async function gmailPull(box, quiet = false, again = false) {
     const trip = m.trip ? byCode.get(m.trip) : null;               // sent to a trip's own address: it goes in that trip
     for (const b of list) {
       if (again) { const it = asItem(b, null); if (have.has(keyOf(r.sha256, it)) || (confOf(it) && have.has(confOf(it)))) continue; }
-      got.push({ ...b, sha256: r.sha256, msgId: m.id, quote: m.subject, tripId: trip?.id ?? null });
+      got.push({ ...b, sha256: r.sha256, msgId: m.id, quote: m.subject, tripId: trip?.id ?? null, sent: Date.parse(r.date ?? "") || 0 });
     }
   }
   // the page moved on, a newer check ran, or (quietly) something else is being suggested: leave it
@@ -1633,6 +1716,7 @@ async function render() {
   applyPhotos();
   if (store.bills && gmail.config()) quietBills();               // Bills by email: at most every 30 minutes
   autoTrips();                                                   // waiting bookings into trips (docs/trips.md §26)
+  autoGmail();                                                   // Gmail's changes to bookings Kos has (§42), at most every 30 minutes
   if (document.getElementById("backupNote")) setTimeout(() => { const n = document.getElementById("backupNote"); if (n) { n.classList.add("leaving"); setTimeout(() => n.remove(), 400); lsSet(SNOOZE, Date.now() + 3 * 864e5); } }, 15000);
   setupTabs();
   lockOffer();
@@ -1691,6 +1775,15 @@ app.addEventListener("click", async (ev) => {
         data = null; await render();
       } catch (e2) { alert(e2.message); }
       return;
+    }
+    if (at("[data-gmail-ok]")) { lastGmail = null; document.getElementById("gmailNote")?.remove(); return; }
+    if (at("[data-gmail-undo]")) {                                 // Gmail's changes back as they were (their emails stay read)
+      const g = lastGmail; lastGmail = null;
+      at("[data-gmail-undo]").disabled = true;
+      for (const a of g.adds) await store.deleteItem(a.id).catch(() => {});
+      for (const d of g.deletes) await store.saveItem(null, bare(d.before));
+      for (const u of g.updates) await store.saveItem(u.id, bare(u.before));
+      data = null; await render(); return;
     }
     if (at("[data-auto-ok]")) { lastAuto = null; document.getElementById("autoNote")?.remove(); return; }
     if (at("[data-auto-undo]")) {
@@ -1838,7 +1931,8 @@ app.addEventListener("click", async (ev) => {
     if (at("[data-add-now]") || at("[data-add-all]")) {
       // Add all leaves out what can't be right (§36): those wait for "Check & use"
       const probs = problemsFor(found);
-      const list = at("[data-add-all]") ? found.filter((b, k) => !probs[k].length) : at("[data-add-now]").dataset.addNow.split(",").map((k) => found[Number(k)]).filter(Boolean);
+      const covered = new Set(shownPlan?.list === found ? [...shownPlan.plan.replaced, ...shownPlan.plan.stale] : []);
+      const list = at("[data-add-all]") ? found.filter((b, k) => !probs[k].length && !covered.has(k)) : at("[data-add-now]").dataset.addNow.split(",").map((k) => found[Number(k)]).filter(Boolean);
       // a booking sent to a trip's own address goes in that trip; the rest in the trip being added to, else the
       // one its dates fall in. One Kos already has: updated with what changed (its trip stays), or left as is;
       // a cancellation is never added (its Delete button is beside it)
@@ -1864,6 +1958,15 @@ app.addEventListener("click", async (ev) => {
       const into = [...new Set(list.map(intoTrip))];
       data = null; draft = null; found = [];
       location.hash = into.length === 1 && into[0] ? `#/trip/${into[0]}` : "#/";
+      return;
+    }
+    if (at("[data-apply-plan]")) {                                // Update in Kos: an email's rebooking (§42), as the quiet check does it
+      if (!shownPlan) return;
+      at("[data-apply-plan]").disabled = true;
+      const { plan, list } = shownPlan; shownPlan = null;
+      lastGmail = await applyEmailPlan(plan, list, { gmailRead: foundFrom === "gmail" });
+      const box = document.getElementById("suggestBox");
+      if (box) box.innerHTML = `${gmailBanner()}${suggestionsHtml(found, foundFrom)}`;
       return;
     }
     if (at("[data-del-match]")) {                                 // a cancellation's booking, deleted from Kos

@@ -106,7 +106,7 @@ const ROUTES: Array<[method: string, path: RegExp, handler: Handler]> = [
   ["DELETE", /^\/trips\/(\d+)$/, ({ env, params }) => kos.deleteTrip(env, Number(params[0]))],
   ["POST", /^\/trips\/items$/, ({ env, request }) => kos.saveItem(env, request)],
   ["PUT", /^\/trips\/items\/(\d+)$/, ({ env, request, params }) => kos.saveItem(env, request, Number(params[0]))],
-  ["DELETE", /^\/trips\/items\/(\d+)$/, ({ env, params }) => kos.deleteItem(env, Number(params[0]))],
+  ["DELETE", /^\/trips\/items\/(\d+)$/, ({ env, params, url }) => kos.deleteItem(env, Number(params[0]), url)],
   ["POST", /^\/trips\/read-email$/, ({ env, request }) => kos.readEmail(env, request)],
   ["POST", /^\/trips\/flight-lookup$/, ({ env, request }) => kos.flightLookup(env, request)],
   // files attached to a booking (docs/trips.md §38), in R2

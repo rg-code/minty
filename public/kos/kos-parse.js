@@ -341,12 +341,17 @@ export function parseBookings(raw, opts = {}) {
     .map((m) => [m.index, m.index + m[0].length]);
   // a schedule change's old times ("Was 11:25", "Original flight (no longer valid)", struck through):
   // the line, and a block it heads up to the next blank line
+  const oldPlan = [];
   for (const m of text.matchAll(/^[^\n]*(?:\b(?:previous(?:ly)?|original(?:ly)?(?: (?:flight|time|schedule|itinerary|departure|arrival))?|old (?:flight|time|schedule|itinerary)|no longer valid|changed from|formerly|cancell?ed flight)\b|\bwas\s*:|\(was\b|~~)[^\n]*/gim)) {
     const end = text.indexOf("\n\n", m.index);
     const header = !/\d{1,2}[:h]\d{2}/.test(m[0]);
-    notTrip.push([m.index, header ? (end < 0 ? text.length : end) : m.index + m[0].length]);
+    const span = [m.index, header ? (end < 0 ? text.length : end) : m.index + m[0].length];
+    notTrip.push(span); oldPlan.push(span);
   }
   const inNot = (i) => notTrip.some(([a, b]) => i >= a && i < b);
+  // the old plan's flight numbers and airports aren't the booking's either (owner, 2026-12-07: a connection rebooked as a
+  // direct flight; docs/trips.md §42)
+  const inOld = (i) => oldPlan.some(([a, b]) => i >= a && i < b);
   const ref = opts.ref ?? null;
   const all = { dates: dates(text, { year: opts.year, ref }).filter((d) => !inNot(d.index)), times: times(text).filter((t) => !inNot(t.index)) };
   const conf = confIn(text);
@@ -356,7 +361,10 @@ export function parseBookings(raw, opts = {}) {
   // A cancellation or a marketing email isn't a booking (docs/trips.md §27): a cancellation's bookings
   // come back marked, so Kos can offer to delete the one it has.
   const top = `${subject}\n${text.slice(0, 900)}`;
-  const cancelled = /\b(?:has been|have been|was|were|is|we've|we have)\s+cancell?ed\b|\bcancell?ation (?:confirmation|confirmed|notice)\b|\byour (?:\w+ ){0,3}(?:is|was|has been) cancell?ed\b|\bcancell?ed:/i.test(top)
+  // a change to the booking (a schedule change, a rebooking): its new plan is the booking, even where it says the
+  // original flight was cancelled (docs/trips.md §42)
+  const changed = /\b(?:schedule (?:change|update)|itinerary (?:change|update)|(?:updated|new|revised|changed) (?:itinerary|flight|schedule|reservation|booking)|(?:flight|time) change|rebook(?:ed|ing)?|reschedul(?:e|ed|ing)|(?:has|have) been (?:changed|updated|rebooked|moved)|we(?:'ve| have) (?:moved|changed|rebooked) you|your (?:\w+ ){0,3}(?:has|have) changed)\b/i.test(top);
+  const cancelled = !changed && /\b(?:has been|have been|was|were|is|we've|we have)\s+cancell?ed\b|\bcancell?ation (?:confirmation|confirmed|notice)\b|\byour (?:\w+ ){0,3}(?:is|was|has been) cancell?ed\b|\bcancell?ed:/i.test(top)
     && !/\bfree cancell?ation\b[^\n]{0,30}$/im.test(lineOf(top, top.search(/cancell?ed/i)));
   const promoWords = (text.match(/\b(sale|deals?|offers?|% off|book now|fares? from|from just|limited time|promo code|save up to|starting at|explore|discover)\b/gi) ?? []).length;
   const bookingWords = /\b(confirm(?:ed|ation)|itinerary|reservation|booking|e-?ticket|receipt|ticket number|boarding pass|voucher|your trip|your stay|check-?in)\b/i.test(text);
@@ -365,12 +373,12 @@ export function parseBookings(raw, opts = {}) {
   const promotional = !conf && (promoWords >= 2 || (!bookingWords && text.length > 1200 && !/\b[A-Z]{2}\s?\d{1,4}\b/.test(text)));
 
   // --- flights --------------------------------------------------------------------------------------
-  const fns = flightNumbers(text);
+  const fns = flightNumbers(text).filter((f) => !inOld(f.index));
   const words = airportWords(airports);
   const mentions = [];                                        // { code, index, end, how }
   const pairRe = /\b([A-Z]{3})\s*(?:→|->|–|—|-|>|\bto\b|✈)\s*([A-Z]{3})\b/g;
   const explicit = [];
-  for (const m of text.matchAll(pairRe)) if (m[1] !== m[2] && isAirport(m[1]) && isAirport(m[2])) explicit.push({ from: m[1], to: m[2], index: m.index, end: m.index + m[0].length });
+  for (const m of text.matchAll(pairRe)) if (m[1] !== m[2] && isAirport(m[1]) && isAirport(m[2]) && !inOld(m.index)) explicit.push({ from: m[1], to: m[2], index: m.index, end: m.index + m[0].length });
   // a route written with towns and an arrow ("Bozeman -> Billings", "Salt Lake City → Boise"): each by its airport's name,
   // else its city where one airport has it
   const cities = airportCities(airports), TOWN = "([A-Z][A-Za-z'’`.]{2,}(?:[ -][A-Z][A-Za-z'’`.]{2,}){0,2})";
@@ -382,17 +390,17 @@ export function parseBookings(raw, opts = {}) {
     // only a flight's route: a flight number or "flight" near it (a bus's "Prague → Berlin" isn't one)
     const near = text.slice(Math.max(0, m.index - 160), m.index + m[0].length + 160);
     if (!fns.some((f) => Math.abs(f.index - m.index) < 200) && !/\b(flight|flug|vol|vuelo|volo|airline|boarding)\b/i.test(near)) continue;
-    if (a && b && a !== b && !explicit.some((x) => m.index < x.end && m.index + m[0].length > x.index)) explicit.push({ from: a, to: b, index: m.index, end: m.index + m[0].length, towns: true });
+    if (a && b && a !== b && !inOld(m.index) && !explicit.some((x) => m.index < x.end && m.index + m[0].length > x.index)) explicit.push({ from: a, to: b, index: m.index, end: m.index + m[0].length, towns: true });
   }
   // "(DEN)", "(ORD - O'HARE)", "(Haneda - HND)"
   for (const m of text.matchAll(/\((?:[^()\n]{1,30}?[-–,]\s*)?([A-Z]{3})(?:\s*[-–,][^()\n]{1,30})?\)/g)) {
-    if (!isAirport(m[1]) || explicit.some((x) => m.index < x.end && m.index + m[0].length > x.index)) continue;
+    if (!isAirport(m[1]) || inOld(m.index) || explicit.some((x) => m.index < x.end && m.index + m[0].length > x.index)) continue;
     if (/\b(connection|connecting|layover|change (?:of )?planes|stopover|customs|recheck|lounge)\b/i.test(lineOf(text, m.index))) continue;
     mentions.push({ code: m[1], index: m.index, end: m.index + m[0].length });
   }
   // a bare code on a line with a time, or after Depart/Arrive/From/To labels ("SFO 06:00", "Depart: JFK")
   for (const m of text.matchAll(/\b([A-Z]{3})\b/g)) {
-    if (!isAirport(m[1]) || WORD_CODES.has(m[1]) || mentions.some((x) => x.index <= m.index && x.end >= m.index + 3) || explicit.some((x) => m.index >= x.index && m.index < x.end)) continue;
+    if (!isAirport(m[1]) || WORD_CODES.has(m[1]) || inOld(m.index) || mentions.some((x) => x.index <= m.index && x.end >= m.index + 3) || explicit.some((x) => m.index >= x.index && m.index < x.end)) continue;
     // a connection's or a transfer's note ("ground transportation to your connecting flight … to DEN") isn't this booking's route
     if (/\b(connection|connecting|layover|change (?:of )?planes|stopover|transportation|shuttle|transfer)\b/i.test(lineOf(text, m.index))) continue;
     if (/^ [A-Z]{4,}/.test(text.slice(m.index + 3, m.index + 16))) continue;   // "LOS ANGELES", "SAN FRANCISCO", not "OAK 9:15AM"
@@ -404,7 +412,7 @@ export function parseBookings(raw, opts = {}) {
   if (words && (fns.length || /\bflight\b/i.test(text)) && mentions.length + explicit.length * 2 < 2) {
     for (const m of text.matchAll(/\b[A-Z][A-Za-z'’-]{4,}/g)) {
       const code = words.get(m[0].toLowerCase());
-      if (!code || mentions.some((x) => Math.abs(x.index - m.index) < 30)) continue;
+      if (!code || inOld(m.index) || mentions.some((x) => Math.abs(x.index - m.index) < 30)) continue;
       const ctx = text.slice(Math.max(0, m.index - 60), m.index + 60);
       if (/\d{1,2}[:h]\d{2}|\d\s?[ap]\.?m\b|\b(depart|arriv|from|to)\b/i.test(ctx)) mentions.push({ code, index: m.index, end: m.index + m[0].length, byName: true });
     }
@@ -628,17 +636,18 @@ export function parseBookings(raw, opts = {}) {
   const priced = total && !bookings.some((b) => b.price_cents);
   if (priced && bookings.length && (bookings.length === 1 || bookings.every((b) => b.kind === bookings[0].kind))) Object.assign(bookings[0], { price_cents: total.price_cents, currency: total.currency });
   if (cancelled) for (const b of bookings) b.status = "cancelled";
+  if (changed) for (const b of bookings) b.changed = true;
   // a marketing email ("Sale: Berlin → Bergamo from €19.99"): nothing, unless something in it is anchored
   // like a real booking (a flight's number, a train's, a stay's dates)
   if (promotional) {
     const anchored = bookings.filter((b) => (b.kind === "flight" && b.flight_number && b.start_at?.length > 10) || ((b.kind === "train" || b.kind === "bus") && b.start_at?.length > 10)
       || ((b.kind === "lodging" || b.kind === "car") && b.start_at && b.end_at));
-    if (!anchored.length) return { bookings: [], price: null, cancelled: false, promotional: true };
+    if (!anchored.length) return { bookings: [], price: null, cancelled: false, changed: false, promotional: true };
     bookings.splice(0, bookings.length, ...anchored);
   }
   const card = cardIn(text);
   if (card) for (const x of bookings) Object.assign(x, { card_last4: card.last4, card_network: card.network });
-  return { bookings, price: total ? { price_cents: total.price_cents, currency: total.currency } : null, cancelled, promotional: false };
+  return { bookings, price: total ? { price_cents: total.price_cents, currency: total.currency } : null, cancelled, changed, promotional: false };
 }
 
 // --- names and places ------------------------------------------------------------------------------------
@@ -718,7 +727,7 @@ export function readEmailBookings(email, { airports } = {}) {
   const r = parseBookings(email.text, { ref: Number.isFinite(sent) ? sent : Date.now(), airports, subject: email.subject ?? undefined });
   const on = bookedOn(email.text, email.date);
   if (on) for (const x of r.bookings) x.booked_on = on;
-  return { how: "text", bookings: r.bookings, cancelled: r.cancelled, promotional: r.promotional };
+  return { how: "text", bookings: r.bookings, cancelled: r.cancelled, changed: r.changed, promotional: r.promotional };
 }
 
 

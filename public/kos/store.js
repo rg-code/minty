@@ -347,7 +347,7 @@ const mintyStore = {
   saveTrip: (id, b) => (id ? api("PUT", `/trips/${id}`, b) : api("POST", "/trips", b)),
   deleteTrip: (id) => api("DELETE", `/trips/${id}`),
   saveItem: (id, b) => (id ? api("PUT", `/trips/items/${id}`, b) : api("POST", "/trips/items", b)),
-  deleteItem: (id) => api("DELETE", `/trips/items/${id}`),
+  deleteItem: (id, { into } = {}) => api("DELETE", `/trips/items/${id}${into ? `?into=${encodeURIComponent(into)}` : ""}`),
   readEmail: (buf) => api("POST", "/trips/read-email", null, buf),
   suggestions: (id) => api("GET", `/trips/${id}/suggestions`),
   transactions: (id) => api("GET", `/transactions?trip_id=${id}&limit=1000`),
@@ -608,6 +608,8 @@ export const localFiles = {
   },
   async blob(id) { const r = await ftx("files", "readonly", (s) => rq(s.get(Number(String(id).slice(1))))); return r?.blob ?? null; },
   async remove(id) { await ftx("files", "readwrite", (s) => rq(s.delete(Number(String(id).slice(1))))); },
+  /** A dropped leg's files, to the leg kept (docs/trips.md §42). */
+  async moveItem(from, to) { await ftx("files", "readwrite", async (s) => { for (const r of await rq(s.index("item_id").getAll(from))) await rq(s.put({ ...r, item_id: to })); }).catch(() => {}); },
   async removeForItem(itemId) { await ftx("files", "readwrite", async (s) => { for (const k of await rq(s.index("item_id").getAllKeys(itemId))) await rq(s.delete(k)); }).catch(() => {}); },
   /** Offline copies of Minty's files, by their id. */
   async copyIds() { try { return new Set(await ftx("copies", "readonly", (s) => rq(s.getAllKeys()))); } catch { return new Set(); } },
@@ -760,6 +762,92 @@ export function tripSpan(t) {
  * docs/trips.md §27): the same flight (number and day, or route and day), or the same confirmation and
  * kind. Returns { item, same, changes } where `changes` are the fields the new one has and differ (a
  * schedule change's times, say); `same` when there are none. No match: { item: null }. Pure. */
+// --- Gmail's news for bookings Kos already has (docs/trips.md §42) --------------------------------
+// Owner, 2026-12-07: a connection rebooked as a direct flight, and Kos kept the two old legs. Gmail's quiet check
+// applies what an email changes by itself (owner: automatic), with an Undo; new bookings still wait to be added, and a
+// cancellation still asks before it deletes.
+const codeOf = (s) => String(s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const dayPlus = (d, n) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 864e5).toISOString().slice(0, 10);
+const routeText = (g) => [g[0].dep_airport, ...g.map((i) => i.arr_airport)].join(" → ");
+/** What emails' bookings (Kos's item shape, each with `msgId` and `sent`, its email's time in ms) change in Kos.
+ * - A journey (a connection, or a direct flight) whose code, first airport and last airport are a journey Kos has,
+ *   but with other legs: its legs updated in place (a leg kept for a new flight keeps its attachments and links),
+ *   the legs it no longer has deleted into the first one kept, the new legs it has more of added.
+ * - One booking Kos has, with something new (a schedule change's times, a stay's dates): those fields.
+ * The newest email for a confirmation code wins, and none older than `applied[code]` (when one last changed it).
+ * Returns { updates: [{ id, before, patch, journey? }], deletes: [{ id, before, into }], adds: [{ item }], journeys: [{ was, now,
+ * trip_id }], handled: indexes of `found` it accounted for (applied, or overridden by a newer email), replaced: those of
+ * a journey replaced, stale: those a newer email overrides }. Only a change email (`changed`) replaces a journey. */
+export function planEmailUpdates(found, items, applied = {}) {
+  const out = { updates: [], deletes: [], adds: [], journeys: [], handled: new Set(), replaced: new Set(), stale: new Set() };
+  const touched = new Set();
+  const newest = new Map();                                  // code -> the newest email's time
+  for (const b of found) if (codeOf(b.confirmation)) newest.set(codeOf(b.confirmation), Math.max(newest.get(codeOf(b.confirmation)) ?? -Infinity, b.sent ?? 0));
+  const current = (b) => { const c = codeOf(b.confirmation); return !c || ((b.sent ?? 0) >= (newest.get(c) ?? 0) && (b.sent ?? 0) > (applied[c] ?? -Infinity)); };
+  found.forEach((b, k) => { if (!current(b)) { out.handled.add(k); out.stale.add(k); } });
+  const day = (s) => (s ? String(s).slice(0, 10) : null);
+  // the flight fields an email's leg brings (a time never replaced by a bare date)
+  const diff = (n, o, reused) => {
+    const patch = {};
+    for (const k of ["start_at", "end_at", "airline", "flight_number", "dep_airport", "arr_airport"]) {
+      const v = n[k];
+      if (v === null || v === undefined || v === "") continue;
+      if (k === "start_at" || k === "end_at") { if (String(v).length <= 10 && day(v) === day(o[k])) continue; if (String(v).slice(0, 16) === String(o[k] ?? "").slice(0, 16)) continue; }
+      else if (k === "flight_number" ? codeOf(v) === codeOf(o[k]) : v === o[k]) continue;
+      patch[k] = v;
+    }
+    if (reused) for (const k of ["seat", "dep_gate", "dep_terminal"]) if ((n[k] ?? null) !== (o[k] ?? null)) patch[k] = n[k] ?? null;   // another flight's seat isn't this one's
+    return patch;
+  };
+  const flights = found.map((b, k) => ({ ...b, id: -(k + 1), _k: k }))
+    .filter((b) => b.kind === "flight" && b.status !== "cancelled" && !out.handled.has(b._k) && codeOf(b.confirmation) && b.dep_airport && b.arr_airport && day(b.start_at));
+  for (const msg of new Set(flights.map((b) => b.msgId ?? ""))) {
+    for (const g of journeys(flights.filter((b) => (b.msgId ?? "") === msg))) {
+      // only a change email (a schedule change, a rebooking: kos-parse.js's `changed`) replaces or drops legs; any
+      // other email's legs are only matched one by one below, which never deletes
+      if (!g.every((n) => n.changed)) continue;
+      const first = g[0], last = g.at(-1), lo = dayPlus(day(first.start_at), -1), hi = dayPlus(day(last.end_at ?? last.start_at), 1);
+      const old = items.filter((i) => i.kind === "flight" && !touched.has(i.id) && codeOf(i.confirmation) === codeOf(first.confirmation) && day(i.start_at) && day(i.start_at) >= lo && day(i.start_at) <= hi);
+      const J = journeys(old).find((j) => j[0].dep_airport === first.dep_airport && j.at(-1).arr_airport === last.arr_airport);
+      const key = (i) => `${i.dep_airport}|${i.arr_airport}|${codeOf(i.flight_number)}`;
+      if (!J || (J.length === g.length && J.every((o, n) => key(o) === key(g[n])))) continue;   // the same legs: any new times are the next pass's
+      const free = [...J], pairs = g.map((n) => {
+        const o = free.find((x) => x.dep_airport === n.dep_airport && x.arr_airport === n.arr_airport)
+          ?? free.find((x) => n.flight_number && codeOf(x.flight_number) === codeOf(n.flight_number) && x.dep_airport === n.dep_airport);
+        if (o) free.splice(free.indexOf(o), 1);
+        return { n, o, reused: false };
+      });
+      for (const p of pairs) if (!p.o && free.length) { p.o = free.shift(); p.reused = true; }
+      const keep = pairs.find((p) => p.o)?.o ?? null;
+      for (const p of pairs) {
+        if (!p.o) {
+          const { id, _k, msgId, sent, status, changed, sha256, ...item } = p.n;
+          const like = J.find((o) => o.airline && o.airline === item.airline);                 // the airline's name, as Kos has it
+          out.adds.push({ item: { ...item, name: item.name ?? like?.name ?? null, trip_id: J[0].trip_id ?? null } });
+          continue;
+        }
+        touched.add(p.o.id);
+        const patch = diff(p.n, p.o, p.reused);
+        if (Object.keys(patch).length) out.updates.push({ id: p.o.id, before: p.o, patch, journey: true });
+      }
+      for (const o of free) { touched.add(o.id); out.deletes.push({ id: o.id, before: o, into: keep?.id ?? null }); }
+      out.journeys.push({ was: routeText(J), now: routeText(g), trip_id: J[0].trip_id ?? null });
+      for (const n of g) { out.handled.add(n._k); out.replaced.add(n._k); }
+    }
+  }
+  // one booking with something new: what matchBooking says changed (the same as its Update button)
+  found.forEach((b, k) => {
+    if (out.handled.has(k) || b.status === "cancelled") return;
+    const m = matchBooking(b, items.filter((i) => !touched.has(i.id)));
+    if (!m.item || m.same) return;
+    touched.add(m.item.id); out.handled.add(k);
+    const patch = Object.fromEntries(m.changes.map((c) => [c, b[c]]));
+    if (b.booked_on && !m.item.booked_on) patch.booked_on = b.booked_on;
+    out.updates.push({ id: m.item.id, before: m.item, patch });
+  });
+  return out;
+}
+
 export function matchBooking(b, items) {
   const day = (s) => (s ? String(s).slice(0, 10) : null);
   const min = (s) => (s ? String(s).slice(0, 16) : null);
