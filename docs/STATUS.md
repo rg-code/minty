@@ -175,6 +175,10 @@ there, gitignored here). If that folder exists, read it too.
      status (AeroAPI Personal), and a timeline from bookings, photos' metadata and transactions (§15).
      Street map: OpenFreeMap's tiles; push notifications later. The Gmail script's security change is
      approved (security-plan §6).
+   - **Flights kept current (§40, 2026-12-07):** each leg gets its share of the day's FlightAware calls (runway times
+     count; migration 0035), an open Kos reloads flights while one is near, the first screen's flights are a deck to
+     swipe through, and a long trip name no longer goes under the cover's buttons. Kos on its own follows once the
+     landing site is rebuilt.
    - **Set aside (designed 2026-11-23, not built):** price watching for flights and hotels (trips §37) and Kos's
      AI tools for MCP and the in-app agent ([agent-plan.md](agent-plan.md) §13). Each lists the owner's decisions.
 10. **Landing page and demo upkeep:** after dashboard changes, rebuild and publish the landing

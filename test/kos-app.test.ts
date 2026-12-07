@@ -31,7 +31,7 @@ describe("the page", () => {
     const m = await (await raw("/kos/manifest.webmanifest")).json() as any;
     expect(m).toMatchObject({ id: "/kos/", start_url: "/kos/", scope: "/kos/", name: "Kos" });
     const sw = await (await raw("/kos/sw.js")).text();
-    expect(sw).toContain('const CACHE = "kos-v5"');
+    expect(sw).toContain('const CACHE = "kos-v6"');
     expect(sw).toContain('"/kos/where.js"');
     expect(sw).toContain('"/kos/swipe.js"');                                     // booking cards' swipe actions (§31)
     expect(html).toContain('<script src="/kos/swipe.js" defer></script>');
