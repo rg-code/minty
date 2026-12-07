@@ -3,8 +3,9 @@
 // What goes to FlightAware: a flight's number and date, never a person, a confirmation or a price.
 // - Status: only from a quiet catch-up cron run, a few legs a run. A leg is first asked once its date is
 //   today or tomorrow; then FlightAware's own times set the next ask (6 and 3 hours before, every 10
-//   minutes from 2 hours before until it leaves, hourly in the air (and 10 minutes after its estimated landing),
-//   once after it lands).
+//   minutes from 2 hours before until it's due to leave, every 30 minutes for 6 hours after that until it's seen
+//   leaving, hourly in the air (and 10 minutes after its estimated landing), once after it lands). Each leg gets
+//   its share of the day's calls (docs/trips.md §40), so one leg never leaves the day's other flights unchecked.
 // - Look-up: one ask when someone taps "Look up" on a flight's form (its airports and local times).
 // Both share FLIGHT_STATUS_CALLS_PER_DAY (default 50), counted per UTC day in app_state.
 import type { Env } from "./env";
@@ -37,6 +38,8 @@ export interface AeroFlight {
   fa_flight_id?: string; ident?: string; status?: string; cancelled?: boolean; diverted?: boolean;
   scheduled_out?: string | null; estimated_out?: string | null; actual_out?: string | null;
   scheduled_in?: string | null; estimated_in?: string | null; actual_in?: string | null;
+  // runway times: off the ground and on it. Some airlines and airports give only these, never the gate times above
+  estimated_off?: string | null; actual_off?: string | null; estimated_on?: string | null; actual_on?: string | null; progress_percent?: number | null;
   gate_origin?: string | null; terminal_origin?: string | null; gate_destination?: string | null; terminal_destination?: string | null;
   baggage_claim?: string | null; departure_delay?: number | null; arrival_delay?: number | null; aircraft_type?: string | null;
   origin?: { code_iata?: string | null; timezone?: string | null } | null; destination?: { code_iata?: string | null; timezone?: string | null } | null;
@@ -51,12 +54,16 @@ export interface FlightStatus {
 const s = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 40) : null);
 export function toStatus(f: AeroFlight): FlightStatus {
   const delay = typeof f.departure_delay === "number" ? Math.round(f.departure_delay / 60) : null;
-  const state: FlightStatus["state"] = f.cancelled ? "cancelled" : f.diverted ? "diverted" : f.actual_in ? "landed" : f.actual_out ? "departed"
-    : delay !== null && delay >= 15 ? "delayed" : "scheduled";
+  // the gate times when FlightAware has them, else the runway's: a leg with runway times only would stay "On time"
+  // after it had flown, and be asked until the day's calls ran out (docs/trips.md §40)
+  const left = s(f.actual_out) ?? s(f.actual_off), arrived = s(f.actual_in) ?? s(f.actual_on);
+  const pct = typeof f.progress_percent === "number" ? f.progress_percent : null;
+  const state: FlightStatus["state"] = f.cancelled ? "cancelled" : f.diverted ? "diverted" : arrived || (pct !== null && pct >= 100) ? "landed"
+    : left || (pct !== null && pct > 0) ? "departed" : delay !== null && delay >= 15 ? "delayed" : "scheduled";
   return {
     state, text: s(f.status),
-    dep: { sched: s(f.scheduled_out), est: s(f.estimated_out), act: s(f.actual_out), gate: s(f.gate_origin), terminal: s(f.terminal_origin), tz: s(f.origin?.timezone) },
-    arr: { sched: s(f.scheduled_in), est: s(f.estimated_in), act: s(f.actual_in), gate: s(f.gate_destination), terminal: s(f.terminal_destination), tz: s(f.destination?.timezone) },
+    dep: { sched: s(f.scheduled_out), est: s(f.estimated_out) ?? s(f.estimated_off), act: left, gate: s(f.gate_origin), terminal: s(f.terminal_origin), tz: s(f.origin?.timezone) },
+    arr: { sched: s(f.scheduled_in), est: s(f.estimated_in) ?? s(f.estimated_on), act: arrived, gate: s(f.gate_destination), terminal: s(f.terminal_destination), tz: s(f.destination?.timezone) },
     baggage: s(f.baggage_claim), delay_min: delay, aircraft: s(f.aircraft_type), fa_id: s(f.fa_flight_id), provider: "aeroapi",
   };
 }
@@ -68,15 +75,17 @@ export function nextCheck(st: FlightStatus, now: number): string | null {
   // cancelled: once more at its departure time (it stays on Minty's status strip until then), then done
   if (st.state === "cancelled") return Number.isFinite(out) && out > now ? iso(out) : null;
   if (Number.isFinite(landed)) return now < landed + 30 * MIN ? iso(landed + 30 * MIN) : null;   // once after it lands
-  if (st.dep.act) {                                                                          // in the air: hourly (owner, 2026-11-23),
+  if (st.state === "landed") return null;                                                    // landed with no time given: done
+  if (st.dep.act || st.state === "departed") {                                                                          // in the air: hourly (owner, 2026-11-23),
     const inAt = at(st.arr.est ?? st.arr.sched);                                             // and 10 minutes after it's due to land
     if (Number.isFinite(inAt) && now > inAt + 6 * HOUR) return null;
     return iso(Number.isFinite(inAt) && inAt + 10 * MIN > now ? Math.min(now + HOUR, inAt + 10 * MIN) : now + HOUR);
   }
   if (!Number.isFinite(out)) return iso(now + 6 * HOUR);
-  if (now > out + 12 * HOUR) return null;                                                    // long gone, never seen leaving
+  if (now > out + 6 * HOUR) return null;                                                     // long gone, never seen leaving
   for (const before of [6 * HOUR, 3 * HOUR, 2 * HOUR]) if (now < out - before) return iso(out - before);
-  return iso(now + 10 * MIN);                                                                // the last 2 hours: every 10 minutes
+  if (now < out) return iso(now + 10 * MIN);                                                 // the last 2 hours: every 10 minutes
+  return iso(now + 30 * MIN);                    // due to have left, not seen leaving (a late answer, a delay FlightAware hasn't timed): every 30
 }
 
 type Leg = { airline: string | null; flight_number: string | null; dep_airport: string | null; arr_airport: string | null; start_at: string | null };
@@ -103,18 +112,38 @@ const flightsPath = (ident: string, day: string) =>
   `/flights/${encodeURIComponent(ident)}?${new URLSearchParams({ ident_type: "designator", start: `${dayAdd(day, -1)}T00:00:00Z`, end: `${dayAdd(day, 2)}T00:00:00Z` })}`;
 
 // --- the cron: status for the legs that are due ---------------------------------------------------
+/** Each leg's share of the day's calls: the cap over the legs being followed that fly today or flew yesterday (UTC
+ * days; at least one). A leg that's finished stops counting, so the rest get more as the day goes on. */
+async function legShare(env: Env, today: string): Promise<number> {
+  const r = await env.DB.prepare(
+    `SELECT count(*) AS n FROM trip_items INDEXED BY idx_trip_items_flight_due
+     WHERE kind = 'flight' AND airline IS NOT NULL AND flight_number IS NOT NULL AND substr(start_at, 1, 10) BETWEEN ?1 AND ?2
+       AND (status_next_at IS NOT NULL OR status_checked_at IS NULL)`).bind(dayAdd(today, -1), today).first<{ n: number }>();
+  return Math.max(1, Math.floor(cap(env) / Math.max(1, r?.n ?? 1)));
+}
+// one more call about this leg today (?1: today), with the columns each update sets
+const COUNT_SQL = "status_calls = CASE WHEN status_calls_day = ?1 THEN status_calls + 1 ELSE 1 END, status_calls_day = ?1";
+
 export async function pollFlights(env: Env, fetchFn: typeof fetch = fetch, now = new Date()): Promise<Record<string, string>> {
   if (!flightsOn(env)) return {};
   const today = now.toISOString().slice(0, 10);
   const legs = (await env.DB.prepare(
-    `SELECT id, airline, flight_number, dep_airport, arr_airport, start_at, flight_status FROM trip_items INDEXED BY idx_trip_items_flight_due
+    `SELECT id, airline, flight_number, dep_airport, arr_airport, start_at, flight_status, status_calls, status_calls_day FROM trip_items INDEXED BY idx_trip_items_flight_due
      WHERE kind = 'flight' AND airline IS NOT NULL AND flight_number IS NOT NULL
        AND ((status_next_at IS NOT NULL AND status_next_at <= ?1)
             OR (status_checked_at IS NULL AND substr(start_at, 1, 10) BETWEEN ?2 AND ?3))
      ORDER BY coalesce(status_next_at, start_at) LIMIT ${PER_RUN}`).bind(now.toISOString(), dayAdd(today, -1), dayAdd(today, 1))
-    .all<Leg & { id: number; flight_status: string | null }>()).results;
+    .all<Leg & { id: number; flight_status: string | null; status_calls: number; status_calls_day: string | null }>()).results;
   const out: Record<string, string> = {};
+  if (!legs.length) return out;
+  const share = await legShare(env, today);
   for (const leg of legs) {
+    if ((leg.status_calls_day === today ? leg.status_calls : 0) >= share) {
+      // this leg's share is used: it waits for the next UTC day, so the day's other flights keep theirs
+      await env.DB.prepare("UPDATE trip_items SET status_next_at = ? WHERE id = ?").bind(`${dayAdd(today, 1)}T00:00:00.000Z`, leg.id).run();
+      out[`leg ${leg.id}`] = "share used";
+      continue;
+    }
     if (!(await takeCall(env, now))) { out.cap = "today's calls are used up"; break; }
     const prev = leg.flight_status ? (JSON.parse(leg.flight_status) as FlightStatus) : null;
     const got = await ask(env, prev?.fa_id ? `/flights/${encodeURIComponent(prev.fa_id)}` : flightsPath(`${leg.airline}${leg.flight_number}`, String(leg.start_at).slice(0, 10)), fetchFn);
@@ -123,13 +152,13 @@ export async function pollFlights(env: Env, fetchFn: typeof fetch = fetch, now =
     if (!f) {
       // not listed (yet): ask again in 6 hours while its day is near, never after
       const next = String(leg.start_at).slice(0, 10) >= dayAdd(today, -1) ? new Date(now.getTime() + 6 * HOUR).toISOString() : null;
-      await env.DB.prepare(`UPDATE trip_items SET status_checked_at = ${NOW_SQL}, status_next_at = ? WHERE id = ?`).bind(next, leg.id).run();
+      await env.DB.prepare(`UPDATE trip_items SET status_checked_at = ${NOW_SQL}, status_next_at = ?2, ${COUNT_SQL} WHERE id = ?3`).bind(today, next, leg.id).run();
       out[`leg ${leg.id}`] = "not found";
       continue;
     }
     const st = toStatus(f);
-    await env.DB.prepare(`UPDATE trip_items SET flight_status = ?, status_checked_at = ${NOW_SQL}, status_next_at = ? WHERE id = ?`)
-      .bind(JSON.stringify(st), nextCheck(st, now.getTime()), leg.id).run();
+    await env.DB.prepare(`UPDATE trip_items SET flight_status = ?2, status_checked_at = ${NOW_SQL}, status_next_at = ?3, ${COUNT_SQL} WHERE id = ?4`)
+      .bind(today, JSON.stringify(st), nextCheck(st, now.getTime()), leg.id).run();
     out[`leg ${leg.id}`] = st.state;
   }
   return out;

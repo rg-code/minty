@@ -6,7 +6,7 @@
 // server and not stored). The look: flights, the theme and the map after Flighty; trips after
 // Wanderlog. Hash routes: #/ · #/trip/ID[/flights|/spending] · #/trip/ID/edit · #/new · #/add[?trip=ID] · #/item/ID.
 import { createMap, drawTrip, focus, loadAirports, mapProblem, mapProblemText } from "./map.js";
-import { FILE_ACCEPT, fileKind, localFiles, mintyFiles } from "./store.js";
+import { FILE_ACCEPT, fileKind, flightTimes, localFiles, mintyFiles, upcomingFlights, whenOf } from "./store.js";
 import { MODE, SHARE_BASE, SUM_KINDS, backupDue, cityNames, cityOf, exportFile, importFile, isTripCode, isWikimediaImage, keepData, readShare, reportMail, SHARE_RE, shareLink, shareString, journeys, matchBooking, planTrips, shiftSample, tripSpan, splitBills, store, tripAddress, tripFor, tripSummary } from "./store.js";
 import * as gmail from "./gmail.js";
 import { daySpend, lineFor, tripStats } from "./journal.js";
@@ -34,14 +34,14 @@ const AIRLINE_COLORS = ["#2f6fec", "#d8344a", "#1d9a6c", "#7d4cdb", "#e07b1f", "
 const CAT = { FOOD_AND_DRINK: "Food & drink", TRAVEL: "Travel", TRANSPORTATION: "Transport", ENTERTAINMENT: "Activities", GENERAL_MERCHANDISE: "Shopping",
               PERSONAL_CARE: "Personal care", GENERAL_SERVICES: "Services", RENT_AND_UTILITIES: "Home", MEDICAL: "Medical", BANK_FEES: "Fees" };
 
-let data = null, users = [], airports = {}, programs = null, map = null, mapKey = "", focused = null;
+let data = null, users = [], airports = {}, programs = null, map = null, mapKey = "", focused = null, loadedAt = 0;
 
 // Trips and bookings come from the store (store.js): Minty's API at /kos/ on a Minty, this
 // browser's IndexedDB when Kos runs on its own.
 async function load() {
   // with BAM's programs on a Minty (once), for an award booking's name: "45,000 Wyndham Rewards points"
   const [t, u, a, p] = await Promise.all([store.list(), store.users(), loadAirports(), !programs && MODE === "minty" ? store.programs() : null]);
-  data = t; users = Array.isArray(u) ? u : []; airports = a;
+  data = t; users = Array.isArray(u) ? u : []; airports = a; loadedAt = Date.now();
   if (p) programs = p;
   await mergeFiles();
 }
@@ -107,7 +107,13 @@ function live(f) {
 /** A UTC time in an airport's zone, "09:45" (the browser knows the zones). */
 const zoneTime = (iso, tz) => { const t = Date.parse(iso ?? ""); if (!Number.isFinite(t) || !tz) return null; try { return new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t); } catch { return null; } };
 function status(f) {
-  const ls = live(f);
+  let ls = live(f);
+  // an answer that isn't final (the cron stopped asking: given up, or the day's calls) gives way to the clock 2 hours
+  // after the landing it gave, so a flown leg never says "On time" for good (docs/trips.md §40)
+  if (ls && !["landed", "cancelled", "diverted"].includes(ls.state)) {
+    const due = Date.parse(ls.arr?.act ?? ls.arr?.est ?? ls.arr?.sched ?? "") || instant(f.end_at);
+    if (Number.isFinite(due) && Date.now() > due + 2 * 36e5) ls = null;
+  }
   if (ls) {
     const out = Date.parse(ls.dep.act ?? ls.dep.est ?? ls.dep.sched ?? ""), inn = Date.parse(ls.arr.act ?? ls.arr.est ?? ls.arr.sched ?? ""), now = Date.now();
     const flying = Number.isFinite(out) && Number.isFinite(inn) && inn > out ? Math.max(0, Math.min(1, (now - out) / (inn - out))) : 0.5;
@@ -170,8 +176,6 @@ function flightCard(f, { compact = false, countdown = false } = {}) {
 // --- the trips list ---------------------------------------------------------------------------
 function home() {
   const today = localDay();
-  const flights = data.trips.flatMap((t) => t.items).concat(data.unassigned).filter((i) => i.kind === "flight" && dateOf(i.start_at) && (dateOf(i.end_at) ?? dateOf(i.start_at)) >= today)
-    .sort((a, b) => (a.start_at < b.start_at ? -1 : 1));
   const upcoming = data.trips.filter((t) => t.end_date >= today).sort((a, b) => (a.start_date < b.start_date ? -1 : 1));
   const past = data.trips.filter((t) => t.end_date < today);
   const tripCard = (t) => `<a class="trip-card" href="#/trip/${t.id}">
@@ -195,8 +199,7 @@ function home() {
   return `${autoBanner()}${billsBanner()}${backupReminder(ownTrips.length ? ownTrips : null)}${ready.map((t) => `<a class="card j-ready" href="#/trip/${t.id}/journal"><span class="grow"><b>Your ${esc(t.name)} journal is ready.</b> <span class="muted">Its days, its map and room for your notes.</span></span><span class="btn small primary">Open</span></a>`).join("")}
     ${sample ? `<div class="card sample-note"><span class="grow"><b>Sample trips.</b> Made up, to show what Kos does: open one, look at its flights and map, change anything. They're only in this browser.
       Start your own with <a href="#/new">New trip</a> or <a href="#/add">Add a booking</a>.</span><button type="button" class="btn small" data-sample-remove>Remove them</button></div>` : ""}
-    ${flights.length ? `<div class="section-title"><h2>Next flight</h2><span class="muted">${flights.length > 1 ? `${flights.length - 1} more after it` : ""}</span></div>
-      <div class="hero">${flightCard(flights[0], { countdown: true })}</div>` : ""}
+    ${deckHtml()}
     <div class="section-title"><h2>Trips</h2><a class="btn small" href="#/new">New trip</a></div>
     ${upcoming.length ? `<div class="trips">${upcoming.map(tripCard).join("")}</div>` : `<div class="card muted">No trips coming up. Make one, or add a booking and Kos will hold it until you do.${MODE === "device" && empty ? `
       <div class="actions"><button type="button" class="btn primary" data-sample>Try a sample trip</button><span class="err" id="sampleErr"></span></div>` : ""}</div>`}
@@ -208,6 +211,111 @@ function home() {
     ${MODE === "device" ? `<div class="kos-foot">${supportHtml()}<footer class="w-foot">${alsoFromHtml()}</footer>${copyHtml()}</div>` : ""}
     <a class="fab" href="#/add" aria-label="Add a booking" title="Add a booking">+</a>`;
 }
+
+// --- the first screen's flights: a deck to swipe through (docs/trips.md §40) ----------------------
+// Every flight still to fly (across trips, and bookings waiting for one), soonest first, opening on the current
+// one: the flight in the air, or the next to leave; a landed one stays 30 minutes (store.upcomingFlights). A phone
+// shows one card with the next one peeking in; a wide screen, two side by side. Swiping is the browser's own
+// (CSS scroll snap), so swipe.js's Maps and Edit stay on the trip's pages; the arrows and dots are for a mouse.
+let deckAt = null, deckTouched = 0;     // the flight swiped to and when: a redraw keeps it for 10 minutes
+function deckHtml() {
+  const flights = data ? upcomingFlights(allItems()) : [];
+  if (!flights.length) return `<div id="flightDeck"></div>`;
+  const n = flights.length;
+  const card = (f, k) => { const t = tripById(f.trip_id);
+    return `<div class="deck-card" data-deck-card="${f.id}" role="group" aria-roledescription="slide" aria-label="Flight ${k + 1} of ${n}">
+      ${n > 1 ? `<div class="deck-trip">${t ? `<a href="#/trip/${t.id}">${esc(t.name)}</a>` : `<span>Waiting for a trip</span>`}</div>` : ""}${flightCard(f, { countdown: true })}</div>`; };
+  return `<section id="flightDeck" class="deck${n > 1 ? " many" : ""}" aria-roledescription="carousel" aria-label="Upcoming flights">
+    <div class="section-title"><h2>${n > 1 ? "Upcoming flights" : "Next flight"}</h2><span class="muted" data-deck-count>${n > 1 ? `1 of ${n}` : ""}</span></div>
+    <div class="deck-track hero" tabindex="0">${flights.map(card).join("")}</div>
+    ${n > 1 ? `<div class="deck-nav"><button type="button" class="deck-arrow" data-deck-step="-1" aria-label="Previous flight">‹</button>
+      <span class="deck-dots">${n <= 12 ? flights.map((f, k) => `<button type="button" class="deck-dot" data-deck-go="${k}" aria-label="Flight ${k + 1} of ${n}"></button>`).join("") : ""}</span>
+      <button type="button" class="deck-arrow" data-deck-step="1" aria-label="Next flight">›</button></div>` : ""}
+  </section>`;
+}
+const deckTrack = () => document.querySelector("#flightDeck .deck-track");
+/** The card at the deck's left edge. */
+function deckIndex(track = deckTrack()) {
+  if (!track?.children.length) return 0;
+  const cards = [...track.children], x0 = cards[0].offsetLeft;
+  let best = 0;
+  cards.forEach((c, k) => { if (Math.abs(c.offsetLeft - x0 - track.scrollLeft) < Math.abs(cards[best].offsetLeft - x0 - track.scrollLeft)) best = k; });
+  return best;
+}
+function deckGo(k, { smooth = true, touched = true } = {}) {
+  const track = deckTrack();
+  if (!track?.children.length) return;
+  const cards = [...track.children], i = Math.max(0, Math.min(cards.length - 1, k));
+  if (touched) { deckAt = cards[i].dataset.deckCard; deckTouched = Date.now(); }
+  const still = !smooth || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  track.scrollTo({ left: cards[i].offsetLeft - cards[0].offsetLeft, behavior: still ? "auto" : "smooth" });
+  if (still) deckShow();
+}
+/** The count, the dots and the arrows for where the deck is. */
+function deckShow() {
+  const deck = document.getElementById("flightDeck"), track = deckTrack();
+  if (!track) return;
+  const k = deckIndex(track), n = track.children.length;
+  const count = deck.querySelector("[data-deck-count]");
+  if (count && n > 1) count.textContent = `${k + 1} of ${n}`;
+  deck.querySelectorAll("[data-deck-go]").forEach((d, j) => d.setAttribute("aria-current", String(j === k)));
+  const [prev, next] = deck.querySelectorAll("[data-deck-step]");
+  if (prev) prev.disabled = track.scrollLeft <= 2;
+  if (next) next.disabled = track.scrollLeft + track.clientWidth >= track.scrollWidth - 2;
+}
+function setupDeck() {
+  const track = deckTrack();
+  if (!track) return;
+  // back to the flight swiped to before a redraw, for 10 minutes after the last swipe; else the current flight
+  const keep = Date.now() - deckTouched < 10 * 60e3 ? [...track.children].findIndex((c) => c.dataset.deckCard === String(deckAt)) : -1;
+  if (keep > 0) deckGo(keep, { smooth: false, touched: false });
+  deckShow();
+  let byHand = false;
+  for (const e of ["pointerdown", "touchstart", "wheel", "keydown"]) track.addEventListener(e, () => { byHand = true; }, { passive: true });
+  track.addEventListener("scroll", () => {
+    deckShow();
+    if (byHand) { deckAt = track.children[deckIndex(track)]?.dataset.deckCard ?? null; deckTouched = Date.now(); }
+  }, { passive: true });
+}
+
+// --- keeping flights current while Kos is open (docs/trips.md §40) ---------------------------------
+// Kos used to load its trips once, so an open or resumed Kos kept showing a flight's first status. Now: back on
+// screen, it reloads (after 10 minutes away, the whole page; else the flights); while a flight is within a day,
+// its cards are drawn again each minute (the countdown, landed or not), and on a Minty, within 6 hours, in the
+// air or just landed, FlightAware's latest is fetched every 5 minutes (the cron asks it every 10 at most).
+// Only the first screen and a trip's pages, never while something is being typed or a booking is swiped open.
+let hiddenAt = 0;
+const freshView = () => { const { parts } = route(); return !parts.length || (parts[0] === "trip" && Boolean(parts[1]) && !["edit", "journal", "share"].includes(parts[2] ?? "")); };
+const busy = () => /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? "") || Boolean(app.querySelector(".kos-swipe"));
+/** The flight cards on the page drawn again from the data: the first screen's deck, and a trip's cards. */
+function redrawFlights() {
+  const deck = document.getElementById("flightDeck");
+  if (deck) { deck.outerHTML = deckHtml(); setupDeck(); }
+  for (const el of app.querySelectorAll("article.flight[data-item]")) {
+    if (el.closest("#flightDeck")) continue;
+    const i = itemById(Number(el.dataset.item));
+    if (i) el.outerHTML = flightCard(i, { compact: el.classList.contains("compact") });
+  }
+}
+async function freshen(reload) {
+  if (document.hidden || !data || !freshView() || busy()) return;
+  if (reload && MODE === "minty") { try { await load(); } catch { return; } }   // offline: what's shown stays
+  if (freshView() && !busy()) redrawFlights();
+}
+setInterval(() => {
+  if (!data) return;
+  const next = upcomingFlights(allItems())[0], now = Date.now();
+  const dep = next ? flightTimes(next).dep : null;
+  if (dep === null || dep - now > 864e5) return;                      // nothing within a day: nothing to redraw
+  freshen(dep - now < 6 * 36e5 && now - loadedAt >= 5 * 60e3);
+}, 60e3);
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (!data || !freshView() || busy()) return;
+  if (hiddenAt && Date.now() - hiddenAt > 10 * 60e3) { const y = scrollY; await refresh(); scrollTo(0, y); }   // new bookings, trips, statuses
+  else freshen(Date.now() - loadedAt >= 60e3);
+});
+addEventListener("pageshow", (e) => { if (e.persisted) freshen(true); });   // back from the browser's page cache
 
 // --- Kos on its own: the first screen, and the device lock as the last step (docs/trips.md §17.4) ----
 // The first screen's support pills, other projects and © line; standalone Kos's trip list ends with them too.
@@ -375,7 +483,7 @@ function tripView(t, tab) {
   const tabs = [["", "Itinerary"], ["flights", "Flights"], ["lodging", "Lodging"], ...(store.spending ? [["spending", "Spending"]] : []), ...(kindTab ? [kindTab] : [])];
   const addLink = (k, words) => `<p class="kind-add"><a href="#/add?trip=${t.id}&kind=${k}">+ ${words}</a></p>`;
   const stays = t.items.filter((i) => i.kind === "lodging").sort((a, b) => ((a.start_at ?? "") < (b.start_at ?? "") ? -1 : 1));
-  const flights = t.items.filter((i) => i.kind === "flight").sort((a, b) => ((a.start_at ?? "") < (b.start_at ?? "") ? -1 : 1));
+  const flights = t.items.filter((i) => i.kind === "flight").sort((a, b) => (whenOf(a.start_at) ?? Infinity) - (whenOf(b.start_at) ?? Infinity));   // by instant: times carry their own offsets
   let body;
   if (tab === "flights") body = (flights.length ? flights.map((f) => flightCard(f)).join("") : `<div class="card muted">No flights in this trip yet.</div>`) + addLink("flight", "Add a flight");
   else if (tab === "lodging") body = (stays.length ? stays.map((s) => stayCard(s, t)).join("") : `<div class="card muted">No stays in this trip yet.</div>`) + addLink("lodging", "Add a stay");
@@ -1521,6 +1629,7 @@ async function render() {
     return;
   }
   app.innerHTML = home();
+  setupDeck();
   applyPhotos();
   if (store.bills && gmail.config()) quietBills();               // Bills by email: at most every 30 minutes
   autoTrips();                                                   // waiting bookings into trips (docs/trips.md §26)
@@ -1542,6 +1651,8 @@ app.addEventListener("click", async (ev) => {
   const t = ev.target, at = (s) => t.closest(s);
   const err = (m) => { const box = app.querySelector("#formErr, #sugErr"); if (box) box.textContent = m; else alert(m); };
   try {
+    if (at("[data-deck-step]")) { deckGo(deckIndex() + Number(at("[data-deck-step]").dataset.deckStep)); return; }
+    if (at("[data-deck-go]")) { deckGo(Number(at("[data-deck-go]").dataset.deckGo)); return; }
     if (at("[data-tab]")) { const id = route().parts[1]; location.hash = `#/trip/${id}${at("[data-tab]").dataset.tab ? `/${at("[data-tab]").dataset.tab}` : ""}`; return; }
     if (at("[data-ics]")) { const id = Number(at("[data-ics]").dataset.ics); ics(id < 0 ? previewTrip(pendingShare)?.items.find((x) => x.id === id) : itemById(id)); return; }
     if (at(".preview [data-item]")) {                               // a shared trip's preview: show it on the map, never open it

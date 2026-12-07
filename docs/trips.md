@@ -1436,3 +1436,47 @@ skips; a big desktop map asks for many more of them than a phone's. Now (`public
 - only no WebGL, the map library missing, or OpenFreeMap's style not loading stop the map; a slow load keeps it;
 - the message says which: WebGL off ("Settings → System → Use graphics acceleration" in Chrome or Edge), the tiles
   blocked or offline (an ad or privacy blocker on tiles.openfreemap.org), or the library.
+
+## 40. Flights kept current, and a deck of them on the first screen (owner, 2026-12-07)
+
+On a day with two flights, the owner saw FlightAware's status for the first flight only, and the first stayed Kos's
+"Next flight" after it had landed, until midnight. What could cause it, and what changed (plus a trip-page bug
+found the same day):
+- **One leg could use up the day's calls** (`src/flights.ts`; the likeliest server-side cause, not yet confirmed
+  against the household's rows). Kos took a leg as departed or landed only from FlightAware's gate times
+  (`actual_out` / `actual_in`); some airlines and airports give only runway times (`actual_off` / `actual_on`). A
+  leg never seen leaving was asked every 10 minutes until 12 hours past its time, more than the day's 50 calls,
+  which would leave the day's second flight unasked. Now:
+  - runway times count when the gate's aren't there (and FlightAware's `progress_percent`: 100 is landed);
+  - past its time and still not seen leaving, a leg is asked every 30 minutes, and given up 6 hours on;
+  - **each leg gets its share of the day's calls**: `FLIGHT_STATUS_CALLS_PER_DAY` over the legs being followed that
+    fly today or flew yesterday (UTC). Counted per leg per day (`0035_flight_status_calls.sql`: `status_calls`,
+    `status_calls_day`; reset with the status when a leg's number, day or airports change). A leg past its share
+    waits for the next UTC day. A leg that's done stops counting, so the
+    rest get more. Two long flights on one day can each run out of their half partway; the cap stays the owner's.
+- **A status that stopped being asked showed forever:** a card trusted FlightAware's last answer over the clock, so
+  a leg left at "scheduled" (given up, or never asked again) said "On time" after it had flown. Now an answer that
+  isn't final (landed, cancelled, diverted) gives way to the clock 2 hours after the landing it gave.
+- **Kos never reloaded while open** (`public/kos/kos.js`). It loaded the trips once, so an open or resumed Kos
+  (an installed app most of all) kept a flight's first status. Now, on the first screen and a trip's pages:
+  - back on screen it reloads (after 10 minutes away, the whole page; else the flight cards);
+  - while a flight leaves within a day, its cards are drawn again each minute (the countdown, landed or not);
+  - on a Minty, within 6 hours of leaving, in the air or just landed, `GET /trips` is fetched again every 5 minutes
+    (the cron asks FlightAware every 10 minutes at most);
+  - never while something is being typed or a booking is swiped open. Only the flight cards are drawn again, so
+    a trip's map stays put.
+- **"Next flight" was picked by date** and sorted as text (times carry their own offsets). Now
+  `store.upcomingFlights` (both stores, so Kos on its own too): every flight still to fly, in the air, or landed in
+  the last **30 minutes** (`LANDED_GRACE_MIN`, owner), soonest first by its instant. FlightAware's times come first
+  (a delayed landing keeps it), else the booking's; a cancelled flight goes once it was due to leave. A trip's
+  Flights tab sorts by instant too.
+- **The deck** (owner: all upcoming flights, across trips and bookings waiting for one): the first screen's flights
+  as cards to swipe through, the browser's own scroll snap (no gesture code, so `swipe.js`'s Maps and Edit stay on
+  the trip's pages). It opens on the current flight. A phone shows one card with the next one's edge; a screen
+  900 px wide or more, two side by side. Each card names its trip. "1 of 4", dots (up to 12), and arrows for a
+  mouse or keyboard. A redraw keeps the card swiped to for 10 minutes after the last swipe.
+- **A long trip name on a phone** went under the cover's Share, Journal, Edit and Add booking buttons: they sat on
+  top of the cover. Now they're a row at the cover's top, in its flow, so a long name makes the cover taller.
+
+The service worker's cache is `kos-v6`. Kos on its own gets all of it except FlightAware, once the landing site is
+rebuilt (`scripts/build-kos.mjs`).

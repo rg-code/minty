@@ -162,6 +162,41 @@ export function tripFor(day, trips) {
   return eve.length === 1 ? eve[0] : null;
 }
 
+// --- the flights on Kos's first screen (docs/trips.md §40) -----------------------------------------
+/** A booking's time as an instant: with its offset when it has one (from email), else as this device's local
+ * time (typed in); a bare date is that day's start. null when it isn't a time. */
+export function whenOf(s) {
+  if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(s)) return null;
+  const t = /(Z|[+-]\d{2}:?\d{2})$/.test(s) ? Date.parse(s) : Date.parse(s.length >= 16 ? s.slice(0, 16) : `${s.slice(0, 10)}T00:00`);
+  return Number.isFinite(t) ? t : null;
+}
+const liveOf = (f) => {
+  if (!f?.flight_status) return null;
+  try { return typeof f.flight_status === "string" ? JSON.parse(f.flight_status) : f.flight_status; } catch { return null; }
+};
+/** How long a landed flight stays the first screen's current flight ("Landed · Belt 5"; owner, 2026-12-07). */
+export const LANDED_GRACE_MIN = 30;
+/** A flight's departure and landing as instants, FlightAware's times first (on a Minty), else the booking's; and
+ * when the first screen is done with it: 30 minutes after it lands, or a cancelled one once it was due to leave. */
+export function flightTimes(f) {
+  const ls = liveOf(f);
+  const dep = (ls && whenOf(ls.dep?.act ?? ls.dep?.est ?? ls.dep?.sched ?? null)) ?? whenOf(f.start_at);
+  let lands = (ls && whenOf(ls.arr?.act ?? ls.arr?.est ?? ls.arr?.sched ?? null)) ?? whenOf(f.end_at);
+  if (lands !== null && typeof f.end_at === "string" && f.end_at.length < 16 && !(ls?.arr)) lands += 864e5;   // a bare date: the day's end
+  if (dep !== null && (lands === null || lands < dep)) lands = dep + (String(f.start_at ?? "").length >= 16 ? 6 * 36e5 : 864e5);
+  const over = dep === null ? null : ls?.state === "cancelled" ? dep : lands + LANDED_GRACE_MIN * 6e4;
+  return { dep, lands, over };
+}
+/** Every flight still to fly, in the air, or landed in the last 30 minutes, soonest first by its instant (times
+ * carry their own offsets, so their text doesn't sort): the deck on Kos's first screen opens on the first. */
+export function upcomingFlights(items, now = Date.now()) {
+  return items.filter((i) => i?.kind === "flight")
+    .map((f) => ({ f, ...flightTimes(f) }))
+    .filter((x) => x.dep !== null && x.over > now)
+    .sort((a, b) => a.dep - b.dep || (a.f.id ?? 0) - (b.f.id ?? 0))
+    .map((x) => x.f);
+}
+
 export function backupDue({ now, backedUp, oldestOwn, snoozedUntil }) {
   if (!oldestOwn) return false;
   if (snoozedUntil && now < snoozedUntil) return false;

@@ -249,10 +249,11 @@ export async function saveItem(env: Env, request: Request, id?: number): Promise
   const geo = { geo_source: keptLookup && !moved ? "lookup" : null, geo_tried_at: old && !moved ? old.geo_tried_at ?? null : null };
   // a flight's live status (§32) belongs to its number, day and airports: a change to one starts it afresh
   const sameLeg = old && ["airline", "flight_number", "dep_airport", "arr_airport"].every((k) => f[k as keyof typeof f] === old[k]) && String(f.start_at ?? "").slice(0, 10) === String(old.start_at ?? "").slice(0, 10);
-  const fs = sameLeg ? { flight_status: old.flight_status ?? null, status_checked_at: old.status_checked_at ?? null, status_next_at: old.status_next_at ?? null }
-                     : { flight_status: null, status_checked_at: null, status_next_at: null };
-  const cols = [...ITEM_COLS, "geo_source", "geo_tried_at", "flight_status", "status_checked_at", "status_next_at"] as const;
-  const v = [...ITEM_COLS.map((c) => f[c]), geo.geo_source, geo.geo_tried_at, fs.flight_status, fs.status_checked_at, fs.status_next_at];
+  // (its calls today too, §40: another flight starts with its own share)
+  const fs = sameLeg ? { flight_status: old.flight_status ?? null, status_checked_at: old.status_checked_at ?? null, status_next_at: old.status_next_at ?? null, status_calls: old.status_calls ?? 0, status_calls_day: old.status_calls_day ?? null }
+                     : { flight_status: null, status_checked_at: null, status_next_at: null, status_calls: 0, status_calls_day: null };
+  const cols = [...ITEM_COLS, "geo_source", "geo_tried_at", "flight_status", "status_checked_at", "status_next_at", "status_calls", "status_calls_day"] as const;
+  const v = [...ITEM_COLS.map((c) => f[c]), geo.geo_source, geo.geo_tried_at, fs.flight_status, fs.status_checked_at, fs.status_next_at, fs.status_calls, fs.status_calls_day];
   let saved: number;
   if (!old) {
     saved = (await env.DB.prepare(`INSERT INTO trip_items (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) RETURNING id`).bind(...v).first<{ id: number }>())!.id;

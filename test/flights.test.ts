@@ -56,6 +56,20 @@ describe("a flight's status from FlightAware's answer", () => {
     expect(nextCheck(toStatus(flight({ cancelled: true })), out - H)).toBe("2027-04-05T16:00:00.000Z");   // once more at its time (on the strip till then)
     expect(nextCheck(toStatus(flight({ cancelled: true })), out + H)).toBeNull();
   });
+  it("reads runway times when FlightAware has no gate times (owner, 2026-12-07)", () => {
+    const off = toStatus(flight({ actual_off: "2027-04-05T16:12:00Z", estimated_on: "2027-04-05T21:20:00Z", estimated_in: null }));
+    expect(off).toMatchObject({ state: "departed", dep: { act: "2027-04-05T16:12:00Z" }, arr: { est: "2027-04-05T21:20:00Z" } });
+    expect(toStatus(flight({ actual_off: "2027-04-05T16:12:00Z", actual_on: "2027-04-05T21:15:00Z" }))).toMatchObject({ state: "landed", arr: { act: "2027-04-05T21:15:00Z" } });
+    expect(toStatus(flight({ actual_out: "2027-04-05T16:05:00Z", actual_off: "2027-04-05T16:12:00Z" })).dep.act).toBe("2027-04-05T16:05:00Z");   // the gate's first
+    expect(toStatus(flight({ progress_percent: 100 })).state).toBe("landed");
+    expect(nextCheck(toStatus(flight({ progress_percent: 100 })), Date.parse("2027-04-05T22:00:00Z"))).toBeNull();
+  });
+  it("past its time and never seen leaving: every 30 minutes, then done 6 hours on", () => {
+    const st = toStatus(flight()), out = Date.parse("2027-04-05T16:00:00Z"), H = 3_600_000;
+    expect(nextCheck(st, out + 0.5 * H)).toBe("2027-04-05T17:00:00.000Z");
+    expect(nextCheck(st, out + 5 * H)).toBe("2027-04-05T21:30:00.000Z");
+    expect(nextCheck(st, out + 6.5 * H)).toBeNull();
+  });
   it("picks the leg by its airports and the departure nearest its day", () => {
     const other = flight({ fa_flight_id: "next-day", scheduled_out: "2027-04-06T16:00:00Z" });
     const elsewhere = flight({ fa_flight_id: "elsewhere", origin: { code_iata: "LAX" } });
@@ -114,6 +128,40 @@ describe("the cron, and Look up", () => {
     expect(Object.values(await pollFlights(FA, down.fn, now))).toEqual(["unavailable"]);
   });
 
+  it("a leg past its share of the day's calls waits for the next day; the day's other leg is still asked", async () => {
+    const now = new Date("2027-04-05T07:00:00Z");
+    const a = await leg({ flight_number: "1", start_at: "2027-04-05T09:00" }), b = await leg({ flight_number: "2", start_at: "2027-04-05T15:00" });
+    await db.prepare("UPDATE trip_items SET status_calls = 5, status_calls_day = '2027-04-05' WHERE id = ?").bind(a).run();
+    const fa = fakeFa(() => ({ flights: [] }));
+    const out = await pollFlights({ ...FA, FLIGHT_STATUS_CALLS_PER_DAY: "10" } as Env, fa.fn, now);   // two legs today: 5 each
+    expect(out).toEqual({ [`leg ${a}`]: "share used", [`leg ${b}`]: "not found" });
+    expect(fa.asked).toHaveLength(1);
+    expect((await row(a)).status_next_at).toBe("2027-04-06T00:00:00.000Z");
+    expect(await db.prepare("SELECT status_calls, status_calls_day FROM trip_items WHERE id = ?").bind(b).first()).toEqual({ status_calls: 1, status_calls_day: "2027-04-05" });
+  });
+
+  it("two flights on one day: a first leg FlightAware never shows leaving doesn't use up the second's calls (owner, 2026-12-07)", async () => {
+    // UA 1: due out 08:00Z, never seen leaving (no gate or runway times). UA 2: 16:00Z to 21:30Z, flown as booked.
+    const first = await leg({ flight_number: "1", start_at: "2027-04-05T01:00" }), second = await leg({ flight_number: "2", dep: "KOA", arr: "SFO", start_at: "2027-04-05T06:00" });
+    let clock = Date.parse("2027-04-04T12:00:00Z");
+    const one = flight({ fa_flight_id: "UAL1-x", ident: "UAL1", scheduled_out: "2027-04-05T08:00:00Z", estimated_out: "2027-04-05T08:00:00Z", scheduled_in: "2027-04-05T13:00:00Z", estimated_in: "2027-04-05T13:00:00Z" });
+    const two = () => flight({ fa_flight_id: "UAL2-x", ident: "UAL2", origin: { code_iata: "KOA", timezone: "Pacific/Honolulu" }, destination: { code_iata: "SFO", timezone: "America/Los_Angeles" },
+      actual_off: clock >= Date.parse("2027-04-05T16:10:00Z") ? "2027-04-05T16:10:00Z" : null, actual_on: clock >= Date.parse("2027-04-05T21:25:00Z") ? "2027-04-05T21:25:00Z" : null });
+    const fa = fakeFa((p) => (p.includes("UA1") || p.includes("UAL1") ? { flights: [one] } : { flights: [two()] }));
+    const day: Record<string, number> = {};
+    for (; clock <= Date.parse("2027-04-05T23:50:00Z"); clock += 10 * 60_000) {       // every 10-minute catch-up run
+      const before = fa.asked.length;
+      await pollFlights(FA, fa.fn, new Date(clock));
+      const d = new Date(clock).toISOString().slice(0, 10);
+      day[d] = (day[d] ?? 0) + fa.asked.length - before;
+    }
+    expect(day["2027-04-05"]).toBeLessThanOrEqual(50);
+    expect(JSON.parse((await row(second)).flight_status)).toMatchObject({ state: "landed", arr: { act: "2027-04-05T21:25:00Z" } });
+    const used = await db.prepare("SELECT status_calls, status_next_at FROM trip_items WHERE id = ?").bind(first).first<any>();
+    expect(used.status_calls).toBeLessThanOrEqual(25);                                     // its share: half the day's 50
+    expect(used.status_next_at === null || used.status_next_at >= "2027-04-06").toBe(true);   // done, or waiting for the next day
+  });
+
   it("Look up: a flight soon from FlightAware's flights, one months ahead from its schedules and the airports' time zones; none, no key, the cap", async () => {
     const today = new Date().toISOString().slice(0, 10);
     const todays = flight({ scheduled_out: `${today}T16:00:00Z`, scheduled_in: `${today}T21:30:00Z` });
@@ -155,11 +203,14 @@ describe("the cron, and Look up", () => {
 
   it("a leg's status starts afresh when its number, day or airports change, and stays otherwise", async () => {
     const id = await leg({ start_at: "2027-04-05T09:00" });
-    await db.prepare("UPDATE trip_items SET flight_status = '{\"state\":\"delayed\"}', status_checked_at = 'x', status_next_at = '2027-04-05T10:00:00.000Z' WHERE id = ?").bind(id).run();
+    await db.prepare("UPDATE trip_items SET flight_status = '{\"state\":\"delayed\"}', status_checked_at = 'x', status_next_at = '2027-04-05T10:00:00.000Z', status_calls = 7, status_calls_day = '2027-04-05' WHERE id = ?").bind(id).run();
     const put = (b: Record<string, unknown>) => getJson<any>(`/trips/items/${id}`, { method: "PUT", body: JSON.stringify({ kind: "flight", airline: "UA", flight_number: "1234", dep_airport: "SFO", arr_airport: "KOA", start_at: "2027-04-05T09:00", ...b }) });
     await put({ seat: "12A" });
     expect((await row(id)).flight_status).toBe('{"state":"delayed"}');
+    const calls = () => db.prepare("SELECT status_calls, status_calls_day FROM trip_items WHERE id = ?").bind(id).first();
+    expect(await calls()).toEqual({ status_calls: 7, status_calls_day: "2027-04-05" });
     await put({ flight_number: "1235" });
     expect(await row(id)).toMatchObject({ flight_status: null, status_checked_at: null, status_next_at: null });
+    expect(await calls()).toEqual({ status_calls: 0, status_calls_day: null });          // another flight: its own share (§40)
   });
 });
