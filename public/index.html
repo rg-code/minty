@@ -400,6 +400,21 @@
   .tag { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--tag-bg); color: var(--tag-ink); cursor: pointer; }
   .tag:hover { background: var(--tag-hover); }
   .tag.sel { box-shadow: inset 0 0 0 1px var(--accent); }
+  /* a Kos trip it's in (docs/trips.md §41): a label from the trip, not a tag; mint, like the pill bars */
+  .tag.trip { background: var(--mint-track); color: var(--brand-ink); box-shadow: inset 0 0 0 1px var(--mint-line); }
+  .tag.trip:hover { box-shadow: inset 0 0 0 1px var(--brand-dot); }
+  .tag.trip.sel { box-shadow: inset 0 0 0 1.5px var(--brand-dot); }
+  .tag.trip .tripk { opacity: .7; font-weight: 600; }
+  #tagMenu .tripsec { display: flex; align-items: center; gap: 6px; width: 100%; font: inherit; font-size: 12px; font-weight: 600; text-transform: uppercase;
+                      letter-spacing: .04em; color: var(--muted); background: none; border: 0; cursor: pointer; text-align: left; border-radius: 6px; }
+  #tagMenu .tripsec:hover { color: var(--ink); }
+  #tagMenu .tripsec[hidden] { display: none; }
+  .tripsec .caret { display: inline-block; transition: transform .15s; }
+  .tripsec[aria-expanded="true"] .caret { transform: rotate(90deg); }
+  .tripsec .tripcount { margin-left: auto; text-transform: none; letter-spacing: 0; color: var(--brand-ink); background: var(--mint-track); border-radius: 999px; padding: 0 7px; }
+  .tripsec .tripcount:empty { display: none; }
+  .tripopts label { padding-left: 20px; }
+  @media (prefers-reduced-motion: reduce) { .tripsec .caret { transition: none; } }
   .tag.addtag { border: 1px dashed var(--hairline); background: transparent; color: var(--muted); font: inherit; font-size: 11px; }
   .tag.addtag:hover { color: var(--ink); border-color: var(--muted); }
 
@@ -683,6 +698,9 @@
         </div>
         <div class="menutitle tagsec">Tags</div>
         <div class="tagopts" id="tagOpts" role="group" aria-label="Tags"></div>
+        <!-- Kos trips as labels (docs/trips.md §41): a nested group, folded until opened -->
+        <button type="button" class="menutitle tagsec tripsec" id="tripToggle" aria-expanded="false" aria-controls="tripOpts" hidden title="Transactions in any of the ticked Kos trips"><span class="caret" aria-hidden="true">▸</span>Trips<span class="tripcount" id="tripCount"></span></button>
+        <div class="tagopts tripopts" id="tripOpts" role="group" aria-label="Trips" hidden></div>
         <div class="menutitle tagsec" title="Plaid's category for each transaction (CFA's corrections don't change it)">Categories</div>
         <div class="tagopts" id="catOpts" role="group" aria-label="Categories"></div>
       </div>
@@ -849,6 +867,8 @@
   <span class="seltag"><input id="selTag" list="selTags" maxlength="64" placeholder="Tag to add" aria-label="Tag to add" /><datalist id="selTags"></datalist>
     <button type="button" class="pill solid" id="selAdd">Add tag</button></span>
   <select id="selRemove" aria-label="Remove a tag from the selected"><option value="">Remove a tag…</option></select>
+  <select id="selTrip" aria-label="Add the selected to a Kos trip" hidden><option value="">Add to trip…</option></select>
+  <select id="selTripRemove" aria-label="Take the selected out of a Kos trip" hidden><option value="">Remove from trip…</option></select>
   <span class="selmsg" id="selMsg" role="status"></span>
   <button type="button" class="pill" id="selDone">Done</button>
 </div>

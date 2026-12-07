@@ -16,7 +16,7 @@ describe("GET /transactions", () => {
     expect(body[0]).toEqual({
       id: 100, owner: "me", account_id: 10, plaid_txn_id: "txn-100", amount: 84.12, currency: "USD",
       date: "2026-09-20", datetime: null, name: "WHOLE FOODS", merchant_name: "Whole Foods Market",
-      category: "FOOD_AND_DRINK", pending: false, pending_txn_id: null, tags: ["groceries"],
+      category: "FOOD_AND_DRINK", pending: false, pending_txn_id: null, tags: ["groceries"], trips: [],   // Kos trips it's in (§41)
       account_name: "Sapphire", account_mask: "9912", account_type: "credit", account_subtype: "credit card",
       item_id: 1, institution_name: "Chase", account_owner: null,
     });

@@ -4,7 +4,9 @@ let USERS = [{ key: "me", label: "Alex" }, { key: "sam", label: "Sam" }];   // o
 const colorOf = k => { const i = USERS.findIndex(u => u.key === k); return i < 0 ? "var(--muted)" : `var(--u${i % 6})`; };
 const labelOf = k => USERS.find(u => u.key === k)?.label ?? k;
 // cards: card members picked on multi-card accounts, as "<account_id>:<member>" ("" member = none)
-let state = { owner: "all", q: "", start: "", end: "", tags: [], tagMode: "any", categories: [], banks: [], accounts: [], cards: [] };
+// trips: Kos trip ids ticked in the Tags menu's Trips group (any of them; docs/trips.md §41)
+let state = { owner: "all", q: "", start: "", end: "", tags: [], tagMode: "any", categories: [], banks: [], accounts: [], cards: [], trips: [] };
+let TRIPS = [];                    // Kos trips from /trips/list, newest first: labels, the Trips filter, "Add to trip"
 let ITEMS = null;                  // linked bank logins from /items (null until loaded)
 let ACCOUNTS = null;               // their accounts and cards from /accounts (null until loaded)
 let openRows = new Set();          // plaid_txn_id of expanded rows (survives re-render)
@@ -56,7 +58,8 @@ const TRIP = /^\d+$/.test(new URLSearchParams(location.search).get("trip") ?? ""
 async function load(more = false) {
   const seq = ++loadSeq;
   const p = new URLSearchParams();
-  if (TRIP) p.set("trip_id", TRIP);
+  if (TRIP) p.set("trip_id", TRIP);                  // the one-trip view (/?trip=ID) leaves the Trips group out
+  else if (state.trips.length) p.set("trip_id", state.trips.join(","));
   if (state.owner !== "all") p.set("owner", state.owner);
   if (state.q) p.set("q", state.q);
   if (state.start) p.set("start", state.start);
@@ -152,19 +155,51 @@ function populateTagFilter() {
   const chtml = [...cats, "OTHER"].map(c => `<label><input type="checkbox" value="${escapeAttr(c)}" ${state.categories.includes(c) ? "checked" : ""} />${escapeHtml(categoryName(c))}</label>`).join("");
   const copts = document.getElementById("catOpts");
   fillOpts(copts, chtml);
+  populateTripFilter();
   renderTagControls();
 }
 
+// --- Kos trips as labels (docs/trips.md §41): a transaction's trips come with it (t.trips, from the trip's
+// confirmed links, never tag rows); the Tags menu's Trips group filters by them (any ticked trip, AND the tags).
+const tripName = id => TRIPS.find(x => x.id === Number(id))?.name ?? `Trip ${id}`;
+const tripWhen = x => { try { const f = d => new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  return `${f(x.start_date)} – ${f(x.end_date)}, ${x.end_date.slice(0, 4)}`; } catch { return ""; } };
+async function loadTrips() {
+  try {
+    const r = await fetch("/trips/list");
+    if (!r.ok) return;
+    TRIPS = await r.json();
+    state.trips = state.trips.filter(id => TRIPS.some(x => x.id === id));   // a deleted trip leaves the filter
+    populateTripFilter(); renderTagControls();
+    if (selecting) renderSelectBar();
+  } catch {}
+}
+function populateTripFilter() {
+  const toggle = document.getElementById("tripToggle"), opts = document.getElementById("tripOpts");
+  const shown = !TRIP && TRIPS.length > 0;
+  toggle.hidden = !shown;
+  if (!shown) { opts.hidden = true; return; }
+  opts.hidden = toggle.getAttribute("aria-expanded") !== "true";
+  fillOpts(opts, TRIPS.map(x => `<label><input type="checkbox" value="${x.id}" ${state.trips.includes(x.id) ? "checked" : ""} />${escapeHtml(x.name)}<span class="kind">${escapeHtml(tripWhen(x))}</span></label>`).join(""));
+  document.getElementById("tripCount").textContent = state.trips.length ? String(state.trips.length) : "";
+}
+function setTrips(ids) {
+  state.trips = ids;
+  populateTripFilter(); renderTagControls(); load();
+}
+
 function renderTagControls() {
-  const n = state.tags.length, c = state.categories.length;
+  const n = state.tags.length, c = state.categories.length, k = state.trips.length;
   const btn = document.getElementById("tagBtn");
   const tagPart = !n ? "" : n === 1 ? state.tags[0] : `${n} tags · ${state.tagMode}`;
   const catPart = !c ? "" : c === 1 ? categoryName(state.categories[0]) : `${c} categories`;
-  btn.textContent = [tagPart, catPart].filter(Boolean).join(" + ") || "All tags";
-  btn.title = [n ? `Tags (${state.tagMode}): ${state.tags.join(", ")}` : "", c ? `Categories: ${state.categories.map(categoryName).join(", ")}` : ""].filter(Boolean).join(" · ");
-  btn.classList.toggle("active", n + c > 0);
+  const tripPart = !k ? "" : k === 1 ? `Trip: ${tripName(state.trips[0])}` : `${k} trips`;
+  btn.textContent = [tripPart, tagPart, catPart].filter(Boolean).join(" + ") || "All tags";
+  btn.title = [k ? `Trips (any): ${state.trips.map(tripName).join(", ")}` : "", n ? `Tags (${state.tagMode}): ${state.tags.join(", ")}` : "",
+    c ? `Categories: ${state.categories.map(categoryName).join(", ")}` : ""].filter(Boolean).join(" · ");
+  btn.classList.toggle("active", n + c + k > 0);
   for (const b of document.querySelectorAll("#tagMode button")) b.setAttribute("aria-pressed", b.dataset.mode === state.tagMode);
-  document.getElementById("tagClear").disabled = !(n + c);
+  document.getElementById("tagClear").disabled = !(n + c + k);
 }
 
 // --- bank filter: linked bank logins (Plaid Items), grouped by person -------------------------
@@ -417,7 +452,9 @@ function txnHTML(t) {
   const cls = amt < 0 ? "out" : "in";
   const merchant = t.merchant_name || t.name || "—";
   const isOpen = openRows.has(t.plaid_txn_id);
-  const tagChips = (t.tags || []).map(tg =>
+  const tripChips = (t.trips || []).map(x =>
+    `<span class="tag trip${state.trips.includes(x.id) ? " sel" : ""}" data-trip="${x.id}" title="In the Kos trip ${escapeAttr(x.name)}: filter by it"><span class="tripk">Trips ›</span> ${escapeHtml(x.name)}</span>`).join("");
+  const tagChips = tripChips + (t.tags || []).map(tg =>
     `<span class="tag${state.tags.includes(tg) ? " sel" : ""}" data-tag="${escapeAttr(tg)}" title="Filter by ${escapeAttr(tg)}">${escapeHtml(tg)}</span>`).join("") +
     `<button type="button" class="tag addtag" data-addtag aria-label="Add a tag to ${escapeAttr(merchant)}">+ tag</button>`;
   // name each row's person only when there's more than one (or it's someone since removed)
@@ -556,7 +593,7 @@ const CAT = { FOOD_AND_DRINK: "Food & drink", GENERAL_MERCHANDISE: "Shopping", R
               LOAN_PAYMENTS: "Loan payments", TRANSFER_OUT: "Transfers out (not matched)", OTHER: "Other" };
 const catName = c => CAT[c] ?? titleCase(c);
 const monName = (m, opts = { month: "short", year: "numeric" }) => new Date(`${m}-15T12:00:00Z`).toLocaleDateString(undefined, { ...opts, timeZone: "UTC" });
-const filtersOn = () => !!(TRIP || state.q || state.start || state.end || state.tags.length || state.categories.length || state.banks.length || state.accounts.length || state.cards.length);
+const filtersOn = () => !!(TRIP || state.q || state.start || state.end || state.tags.length || state.categories.length || state.banks.length || state.accounts.length || state.cards.length || state.trips.length);
 
 let cardDays = null;                   // this month's spending by day, per person (GET /audit/daily split=owner): the cards' running totals
 let cardLastYear = null;               // the same month last year, the same way: the grey area behind them
@@ -878,6 +915,13 @@ feed.addEventListener("click", (e) => {
     const box = row.querySelector(".selbox");
     if (box && e.target !== box) box.checked = selected.has(t.id);
     renderSelectBar();
+    return;
+  }
+  const filterTrip = e.target.closest(".tag[data-trip]");
+  if (filterTrip && !e.target.closest(".detail")) {        // a row's trip label → filter by that trip
+    e.stopPropagation();
+    const id = Number(filterTrip.dataset.trip);
+    if (!TRIP && !state.trips.includes(id)) setTrips([...state.trips, id]);
     return;
   }
   const filterTag = e.target.closest(".tag[data-tag]");
@@ -1218,7 +1262,16 @@ document.getElementById("tagMode").addEventListener("click", e => {
   state.tagMode = b.dataset.mode; renderTagControls();
   if (state.tags.length > 1) load();
 });
-document.getElementById("tagClear").addEventListener("click", () => { state.categories = []; setTags([]); });
+document.getElementById("tagClear").addEventListener("click", () => { state.categories = []; state.trips = []; setTags([]); });
+// the Trips group: folded until opened; ticking trips narrows to any of them
+document.getElementById("tripToggle").addEventListener("click", () => {
+  const b = document.getElementById("tripToggle"), open = b.getAttribute("aria-expanded") !== "true";
+  b.setAttribute("aria-expanded", String(open));
+  document.getElementById("tripOpts").hidden = !open;
+});
+document.getElementById("tripOpts").addEventListener("change", () => {
+  setTrips([...document.querySelectorAll("#tripOpts input:checked")].map(b => Number(b.value)));
+});
 document.getElementById("catOpts").addEventListener("change", () => {
   state.categories = [...document.querySelectorAll("#catOpts input:checked")].map(b => b.value);
   renderTagControls(); load();
@@ -1430,6 +1483,14 @@ function renderSelectBar() {
   document.getElementById("selRemove").innerHTML = `<option value="">Remove a tag…</option>` + onSelected.map(tg => `<option value="${escapeAttr(tg)}">${escapeHtml(tg)}</option>`).join("");
   document.getElementById("selRemove").disabled = !onSelected.length;
   document.getElementById("selTags").innerHTML = allTags.map(tg => `<option value="${escapeAttr(tg)}">`).join("");
+  // Kos trips (docs/trips.md §41): add the selected to one (or a new one), or take them out of one they're in
+  const addTrip = document.getElementById("selTrip"), outTrip = document.getElementById("selTripRemove");
+  addTrip.hidden = offline;
+  addTrip.disabled = !n;
+  addTrip.innerHTML = `<option value="">Add to trip…</option>` + TRIPS.map(x => `<option value="${x.id}">${escapeHtml(x.name)}</option>`).join("") + `<option value="new">New trip…</option>`;
+  const inTrips = [...new Map(loaded.filter(t => selected.has(t.id)).flatMap(t => t.trips || []).map(x => [x.id, x])).values()];
+  outTrip.hidden = offline || !inTrips.length;
+  outTrip.innerHTML = `<option value="">Remove from trip…</option>` + inTrips.map(x => `<option value="${x.id}">${escapeHtml(x.name)}</option>`).join("");
 }
 function setSelecting(on) {
   selecting = on;
@@ -1619,6 +1680,55 @@ document.getElementById("selRemove").addEventListener("change", e => {
   if (tag) bulkTag({ remove: [tag] }, n => `Removed “${tag}” from ${n.toLocaleString()}.`);
 });
 
-loadUsers().then(() => { loadItems(); loadAccounts(); load(); loadSummary(); loadHealth(); checkSync(false); });
+// Add to trip / Remove from trip (docs/trips.md §41): through Kos's own link route (500 at a time), which also
+// puts the trip's own tags on them (§18) or takes off what it added. Then the list is read again, keeping the
+// selection, so each row's trip labels and tags are the server's.
+async function tripLink(tripId, key, done) {
+  if (!selected.size) return;
+  selMsg.textContent = "Saving…";
+  try {
+    const ids = [...selected];
+    for (let i = 0; i < ids.length; i += 500) {
+      const res = await fetch(`/trips/${tripId}/transactions`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [key]: ids.slice(i, i + 500) }) });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    }
+    const keep = new Set(selected);
+    await load();
+    selected = new Set(loaded.filter(t => keep.has(t.id)).map(t => t.id));
+    render(loaded);
+    selMsg.textContent = done(ids.length);
+    refreshTags();
+  } catch (e) { selMsg.textContent = `Couldn't save: ${e.message}`; }
+}
+/** "New trip…": a name, and the selected transactions' first and last days as its dates; made through Kos's route. */
+async function newTripFromSelected() {
+  const days = loaded.filter(t => selected.has(t.id)).map(t => t.date).filter(Boolean).sort();
+  if (!days.length) return;
+  const name = (prompt(`Name the new trip (${days[0]} to ${days.at(-1)}, from the ${selected.size.toLocaleString()} selected):`) ?? "").trim();
+  if (!name) return;
+  selMsg.textContent = "Making the trip…";
+  try {
+    const res = await fetch("/trips", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name.slice(0, 100), start_date: days[0], end_date: days.at(-1) }) });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    const { id } = await res.json();
+    await loadTrips();
+    await tripLink(id, "confirm", n => `Made the trip “${name}” with ${n.toLocaleString()} transaction${n === 1 ? "" : "s"}. Kos has it too.`);
+  } catch (e) { selMsg.textContent = `Couldn't make the trip: ${e.message}`; }
+}
+document.getElementById("selTrip").addEventListener("change", e => {
+  const v = e.target.value;
+  e.target.value = "";
+  if (v === "new") { newTripFromSelected(); return; }
+  if (v) tripLink(Number(v), "confirm", n => `Added ${n.toLocaleString()} to “${tripName(v)}”.`);
+});
+document.getElementById("selTripRemove").addEventListener("change", e => {
+  const v = e.target.value;
+  e.target.value = "";
+  if (v) tripLink(Number(v), "remove", n => `Took ${n.toLocaleString()} out of “${tripName(v)}”.`);
+});
+
+loadUsers().then(() => { loadItems(); loadAccounts(); loadTrips(); load(); loadSummary(); loadHealth(); checkSync(false); });
 setInterval(() => { if (!document.hidden && !syncBtn.classList.contains("syncing")) checkSync(false); }, 10 * 60 * 1000);   // keep "Last synced" current
 setInterval(() => { if (!document.hidden) loadHealth(); }, 5 * 60 * 1000);   // downloads move every 10 minutes

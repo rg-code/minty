@@ -100,6 +100,7 @@ const ROUTES: Array<[method: string, path: RegExp, handler: Handler]> = [
   ["PUT", /^\/accounts\/(\d+)\/name$/, ({ env, request, params }) => accountNames.renameAccount(env, request, Number(params[0]))],
   // Kos, trips (docs/trips.md; the app is public/kos/)
   ["GET", /^\/trips$/, ({ env }) => kos.listTrips(env)],
+  ["GET", /^\/trips\/list$/, ({ env }) => kos.tripList(env)],   // the trips alone, for the dashboard (§41)
   ["POST", /^\/trips$/, ({ env, config, request }) => kos.saveTrip(env, config, request)],
   ["PUT", /^\/trips\/(\d+)$/, ({ env, config, request, params }) => kos.saveTrip(env, config, request, Number(params[0]))],
   ["DELETE", /^\/trips\/(\d+)$/, ({ env, params }) => kos.deleteTrip(env, Number(params[0]))],

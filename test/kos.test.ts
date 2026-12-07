@@ -172,6 +172,59 @@ describe("a trip's transactions", () => {
   });
 });
 
+describe("trips as labels on Minty's transactions (docs/trips.md §41)", () => {
+  const ids = async () => Object.fromEntries((await rows("SELECT id, plaid_txn_id FROM transactions")).map((r: any) => [r.plaid_txn_id, r.id]));
+  const names = (list: any[]) => list.map((t: any) => t.plaid_txn_id);
+
+  it("GET /trips/list: the trips alone, newest first", async () => {
+    const a = await trip({ name: "Tokyo", start_date: "2027-03-10", end_date: "2027-03-20" });
+    const b = await trip({ name: "Lisbon", start_date: "2027-06-01", end_date: "2027-06-08" });
+    expect((await send("GET", "/trips/list")).body).toEqual([
+      { id: b, name: "Lisbon", start_date: "2027-06-01", end_date: "2027-06-08" },
+      { id: a, name: "Tokyo", start_date: "2027-03-10", end_date: "2027-03-20" },
+    ]);
+  });
+
+  it("each row carries the trips it's confirmed in as labels (never a dismissed one); they aren't tags", async () => {
+    const tokyo = await trip(), work = await trip({ name: "Work week", start_date: "2027-03-11", end_date: "2027-03-14" }), x = await ids();
+    await send("POST", `/trips/${tokyo}/transactions`, { confirm: [x.sushi, x.suica], dismiss: [x.home] });
+    await send("POST", `/trips/${work}/transactions`, { confirm: [x.sushi] });
+    const all = (await send("GET", "/transactions")).body, row = (p: string) => all.find((t: any) => t.plaid_txn_id === p);
+    expect(row("sushi").trips).toEqual([{ id: work, name: "Work week" }, { id: tokyo, name: "Tokyo" }]);   // the later trip first
+    expect(row("suica").trips).toEqual([{ id: tokyo, name: "Tokyo" }]);
+    expect(row("home").trips).toEqual([]);
+    expect(row("sushi").tags).toEqual([]);                                                   // labels, not tag rows
+    expect(await rows("SELECT * FROM transaction_tags")).toEqual([]);
+    // a renamed trip's label follows it
+    await send("PUT", `/trips/${tokyo}`, { name: "Tokyo and Kyoto" });
+    expect((await send("GET", "/transactions")).body.find((t: any) => t.plaid_txn_id === "suica").trips).toEqual([{ id: tokyo, name: "Tokyo and Kyoto" }]);
+  });
+
+  it("filters by several trips (any of them, once each), with the other filters too; checks the ids", async () => {
+    const tokyo = await trip(), work = await trip({ name: "Work week", start_date: "2027-03-11", end_date: "2027-03-14" }), x = await ids();
+    await send("POST", `/trips/${tokyo}/transactions`, { confirm: [x.sushi, x.suica] });
+    await send("POST", `/trips/${work}/transactions`, { confirm: [x.sushi, x.shop] });
+    expect(names((await send("GET", `/transactions?trip_id=${tokyo},${work}`)).body)).toEqual(["shop", "sushi", "suica"]);
+    expect(names((await send("GET", `/transactions?trip_id=${tokyo}&trip_id=${work}`)).body)).toEqual(["shop", "sushi", "suica"]);
+    expect(names((await send("GET", `/transactions?trip_id=${tokyo},${work}&category=FOOD_AND_DRINK`)).body)).toEqual(["sushi"]);
+    await send("PUT", `/transactions/${x.suica}/tags`, { tags: ["transit"] });
+    expect(names((await send("GET", `/transactions?trip_id=${tokyo},${work}&tag=transit`)).body)).toEqual(["suica"]);   // AND with the tags
+    expect((await send("GET", "/transactions?trip_id=1,x")).status).toBe(422);
+    expect((await send("GET", `/transactions?trip_id=${Array.from({ length: 21 }, (_, k) => k + 1).join(",")}`)).status).toBe(422);
+  });
+
+  it("Add to trip from the dashboard: a new trip dated by the transactions, then linked (its own tags follow); Remove from trip", async () => {
+    const x = await ids();
+    const made = await send("POST", "/trips", { name: "Japan", start_date: "2027-03-11", end_date: "2027-03-13", tags: ["reimbursed"] });
+    expect(made.status).toBe(201);
+    expect((await send("POST", `/trips/${made.body.id}/transactions`, { confirm: [x.suica, x.shop] })).body).toMatchObject({ confirmed: 2 });
+    const row = async (p: string) => (await send("GET", "/transactions")).body.find((t: any) => t.plaid_txn_id === p);
+    expect(await row("shop")).toMatchObject({ trips: [{ id: made.body.id, name: "Japan" }], tags: ["reimbursed"] });
+    await send("POST", `/trips/${made.body.id}/transactions`, { remove: [x.shop] });
+    expect(await row("shop")).toMatchObject({ trips: [], tags: [] });
+  });
+});
+
 describe("trip tags (docs/trips.md §18)", () => {
   const tagsOf = async (plaid: string) => (await rows(
     "SELECT tt.tag, tt.trip_id FROM transaction_tags tt JOIN transactions t ON t.id = tt.transaction_id WHERE t.plaid_txn_id = ? ORDER BY tt.position", plaid))

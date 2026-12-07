@@ -15,6 +15,7 @@ const MAX_FILTER_CATEGORIES = 30;   // bound as one JSON list
 // Banks + accounts together. Worst case: 60 ids + 20 tags + 1 tag count + owner, start, end,
 // 2 for q, the categories (one JSON list) and limit = 88 bound parameters, under D1's 100.
 const MAX_FILTER_IDS = 60;    // a card member counts as 2 (account id + name)
+const MAX_FILTER_TRIPS = 20;  // Kos trips filtered on at once (the Tags menu's Trips group, docs/trips.md §41)
 const MAX_CARD_MEMBER_LENGTH = 200;
 export const MAX_TAGS_PER_TXN = 50;
 export const MAX_TAG_LENGTH = 64;
@@ -175,6 +176,7 @@ function cardList(p: URLSearchParams): { accountId: number; member: string | nul
 interface TxnRow {
   pending: number;
   tags: string;
+  trips: string | null;
   [k: string]: unknown;
 }
 
@@ -208,14 +210,17 @@ export async function transactions(env: Env, url: URL): Promise<Response> {
     throw unprocessable(`category must be Plaid categories like FOOD_AND_DRINK (or OTHER, for none), at most ${MAX_FILTER_CATEGORIES}`);
   }
   const limit = intParam(url, "limit", { def: 500, min: 1, max: 1000 })!;
-  // trip_id: a Kos trip's confirmed transactions (docs/trips.md §6). The query then starts from the
-  // trip's links (CROSS JOIN keeps that order), so it reads only that trip's rows.
-  const tripId = intParam(url, "trip_id", { min: 1 });
+  // trip_id (repeatable, or comma-separated): the confirmed transactions of any of these Kos trips (docs/trips.md
+  // §6, §41). The query then starts from those trips' links (by the primary key, trip first; CROSS JOIN keeps that
+  // order), so it reads only their rows; DISTINCT, since a transaction can be in two of them.
+  const tripIds = [...new Set(p.getAll("trip_id").flatMap((s) => s.split(",")).map((s) => s.trim()).filter((s) => s !== ""))];
+  if (tripIds.some((s) => !/^\d+$/.test(s) || Number(s) < 1)) throw unprocessable("trip_id must be trip ids (whole numbers from 1)");
+  if (tripIds.length > MAX_FILTER_TRIPS) throw unprocessable(`at most ${MAX_FILTER_TRIPS} trips can be filtered on`);
+  const trips = tripIds.map(Number);
 
   // Retirement accounts' transactions (an HSA's, say) show in EGG, not here, unless switched back.
   const clauses: string[] = [`NOT ${IN_RETIREMENT("a")}`];
-  const params: unknown[] = [];
-  if (tripId !== undefined)     { clauses.unshift("tl.trip_id = ? AND tl.state = 'confirmed'"); params.unshift(tripId); }
+  const params: unknown[] = [...trips];                 // the trips' links come first, in FROM
   if (owner)                   { clauses.push("t.owner = ?");      params.push(owner); }
   if (accountIds.length || cards.length) {
     const any: string[] = [];
@@ -260,6 +265,7 @@ export async function transactions(env: Env, url: URL): Promise<Response> {
   const where = `WHERE ${clauses.join(" AND ")}`;
   params.push(limit);
 
+  // trips: the Kos trips each row is confirmed in, as labels (docs/trips.md §41), by idx_trip_txn_transaction per row shown
   const sql = `
     SELECT t.id, t.owner, t.account_id, t.plaid_txn_id,
            t.amount_cents / 100.0 AS amount,
@@ -267,20 +273,24 @@ export async function transactions(env: Env, url: URL): Promise<Response> {
            t.pending, t.pending_txn_id, t.account_owner,
            (SELECT json_group_array(tag) FROM
               (SELECT tag FROM transaction_tags tt WHERE tt.transaction_id = t.id ORDER BY tt.position)) AS tags,
+           (SELECT json_group_array(json_object('id', tr.id, 'name', tr.name)) FROM
+              (SELECT tr.id, tr.name FROM trip_transactions tx JOIN trips tr ON tr.id = tx.trip_id
+               WHERE tx.transaction_id = t.id AND tx.state = 'confirmed' ORDER BY tr.start_date DESC, tr.id DESC) tr) AS trips,
            ${ACCOUNT_NAME("a")} AS account_name,
            a.mask    AS account_mask,
            a.type    AS account_type,
            a.subtype AS account_subtype,
            a.item_id,
            i.institution_name
-    FROM ${tripId !== undefined ? "trip_transactions tl CROSS JOIN transactions t ON t.id = tl.transaction_id" : "transactions t"}
+    FROM ${trips.length ? `(SELECT DISTINCT transaction_id FROM trip_transactions WHERE trip_id IN (${marks(trips)}) AND state = 'confirmed') tl
+          CROSS JOIN transactions t ON t.id = tl.transaction_id` : "transactions t"}
     JOIN accounts a ON a.id = t.account_id
     JOIN items i ON i.id = a.item_id
     ${where}
     ORDER BY t.date DESC, t.id DESC
     LIMIT ?`;
   const { results } = await env.DB.prepare(sql).bind(...params).all<TxnRow>();
-  return json(results.map((r) => ({ ...r, pending: Boolean(r.pending), tags: JSON.parse(r.tags) as string[] })));
+  return json(results.map((r) => ({ ...r, pending: Boolean(r.pending), tags: JSON.parse(r.tags) as string[], trips: JSON.parse(r.trips ?? "[]") as { id: number; name: string }[] })));
 }
 
 export async function listTags(env: Env): Promise<Response> {
