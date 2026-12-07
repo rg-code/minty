@@ -277,7 +277,19 @@ export async function saveItem(env: Env, request: Request, id?: number): Promise
   return json({ id: saved }, old ? 200 : 201);
 }
 
-export async function deleteItem(env: Env, id: number): Promise<Response> {
+export async function deleteItem(env: Env, id: number, url?: URL): Promise<Response> {
+  // ?into=<id>: a leg an itinerary change dropped (docs/trips.md §42): its attachments and its transactions' link move
+  // to the leg kept, first
+  const into = Number(url?.searchParams.get("into") ?? "");
+  if (url?.searchParams.has("into")) {
+    if (!Number.isInteger(into) || into <= 0 || into === id) throw unprocessable("into must be another booking's id");
+    const there = await env.DB.prepare("SELECT 1 AS ok FROM trip_items WHERE id = ?").bind(into).first();
+    if (!there) throw new HttpError(404, "the booking to move into isn't there");
+    await env.DB.batch([
+      env.DB.prepare("UPDATE trip_files SET item_id = ?1 WHERE item_id = ?2").bind(into, id),
+      env.DB.prepare("UPDATE trip_transactions SET item_id = ?1 WHERE item_id = ?2").bind(into, id),
+    ]);
+  }
   await deleteBookingFiles(env, id);                         // its attachments, from R2 (their rows go with it)
   const r = await env.DB.prepare("DELETE FROM trip_items WHERE id = ? RETURNING id").bind(id).first();
   if (!r) throw new HttpError(404, "booking not found");

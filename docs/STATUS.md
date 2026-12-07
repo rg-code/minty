@@ -181,6 +181,9 @@ there, gitignored here). If that folder exists, read it too.
      landing site is rebuilt.
    - **Trips as labels on the dashboard (§41, 2026-12-07):** each transaction shows the Kos trips it's in, the Tags
      menu filters by trips (any, with the tags), and Select adds or removes transactions to and from a trip, or a new one.
+   - **Gmail's changes applied by themselves (§42, 2026-12-07):** a rebooking (a connection made direct, new times)
+     updates the legs Kos has, from the first screen's quiet check every 30 minutes, with Undo; the reader skips an
+     old itinerary's flights.
    - **Set aside (designed 2026-11-23, not built):** price watching for flights and hotels (trips §37) and Kos's
      AI tools for MCP and the in-app agent ([agent-plan.md](agent-plan.md) §13). Each lists the owner's decisions.
 10. **Landing page and demo upkeep:** after dashboard changes, rebuild and publish the landing
